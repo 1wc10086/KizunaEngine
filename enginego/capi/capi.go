@@ -44,6 +44,8 @@ type handle struct {
 	// runs；只有 dirty=true 时宿主才会发布新帧，所以 runs 变化也要抬高 dirty。
 	lastRunSig uint64
 	runSigSet  bool
+	// pendingOptions 暂存 OpOpen 完成前收到的 OpSetOption，打开引擎后立刻重放。
+	pendingOptions map[uint32]bool
 }
 
 var (
@@ -104,6 +106,7 @@ func Destroy(h unsafe.Pointer) {
 			_ = closer.Close()
 		}
 		entry.engine = nil
+		entry.pendingOptions = nil
 		entry.mu.Unlock()
 		entry.composeMu.Unlock()
 	}
@@ -191,6 +194,15 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 		return opScan(seq, r)
 	}
 	if h.engine == nil {
+		if op == wire.OpSetOption {
+			if h.pendingOptions == nil {
+				h.pendingOptions = make(map[uint32]bool)
+			}
+			h.pendingOptions[r.U32(57)] = r.Bool(7)
+			w := wire.NewWriter()
+			w.Bool(1, true)
+			return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
+		}
 		switch op {
 		case wire.OpSubmitName,
 			wire.OpSubmitYesNo,
@@ -203,7 +215,6 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 			wire.OpSetPreview,
 			wire.OpSlotPreview,
 			wire.OpCgCatalog,
-			wire.OpSetOption,
 			wire.OpKey,
 			wire.OpWheel,
 			// 主界面/影片这四条和上面几条一样是"引擎还没打开时也可能被问到"的查询：
@@ -949,6 +960,14 @@ func opOpen(h *handle, seq uint32, r *wire.Reader) []byte {
 	}
 	if err != nil {
 		return respondError(seq, wire.StatusError, err.Error())
+	}
+	if len(h.pendingOptions) > 0 {
+		if setter, ok := e.(core.OptionSetter); ok {
+			for key, value := range h.pendingOptions {
+				setter.SetOption(key, value)
+			}
+		}
+		clear(h.pendingOptions)
 	}
 	// 引擎打开完成（脚本、配置、目录索引都已装载）：这是进程里最集中的一次性分配
 	// 段，此时把浮动垃圾交还给 OS，进游戏后就不再需要完整的 STW 回收，见 core/gc.go。
