@@ -54,6 +54,11 @@ type GlobalSave struct {
 	// AncientUnknown 是 ancient 头里对白数后面的那个 int32（实测为 1），
 	// 原样保留，写回时不要改掉。
 	AncientUnknown int32
+	// UnprefixedTables 表示 MDDVD 世代的 common.dat：
+	// 32 字节 MD5 头 + 前缀块 + [int32 对白数 + 对白表] + 8 字节间隔 +
+	// 无长度前缀的 CG 解锁表 + 无长度前缀的场景解锁表。
+	// 写回时保持无长度前缀，避免破坏原引擎存档格式。
+	UnprefixedTables bool
 }
 
 const (
@@ -64,6 +69,8 @@ const (
 	// globalMaxScan 是锚点搜索范围上限：三张表一定在文件前部，
 	// 扫太远只会把"不是本作的文件"误判成有效。
 	globalMaxScan = 1 << 20
+	// globalUnprefixedGapSize 是 MDDVD 原版 common.dat 中对白表与 CG 表之间的固定间隔（两个 int32）。
+	globalUnprefixedGapSize = 8
 )
 
 var errGlobalSaveCorrupt = errors.New("bishop global save: corrupt")
@@ -122,6 +129,9 @@ func ParseGlobalSave(raw []byte, want GlobalExpectations) (*GlobalSave, error) {
 	}
 	cgAt := globalFindTable(raw, want.CgCount, messageEnd)
 	if cgAt < 0 {
+		if parsed, ok := parseUnprefixedGlobalSave(raw, messageAt, message, messageEnd, want); ok {
+			return parsed, nil
+		}
 		return nil, errGlobalSaveCorrupt
 	}
 	cg, cgEnd, ok := globalReadBlock(raw, cgAt)
@@ -177,6 +187,9 @@ func (g *GlobalSave) Encode() []byte {
 	}
 	if g.Ancient {
 		return g.encodeAncient()
+	}
+	if g.UnprefixedTables {
+		return g.encodeUnprefixed()
 	}
 	size := globalHeaderSize + len(g.Prefix)
 	size += 4 + len(g.MessageRead)
@@ -438,6 +451,52 @@ func (g *GlobalSave) encodeAncient() []byte {
 	out = append(out, g.MessageRead...)
 	binary.LittleEndian.PutUint32(buf[:], uint32(len(g.SceneUnlocked)))
 	out = append(out, buf[:]...)
+	out = append(out, g.SceneUnlocked...)
+	return append(out, g.Tail...)
+}
+
+// parseUnprefixedGlobalSave 解析 MDDVD 世代的 common.dat。
+//
+// 实测布局（28657 字节）：
+//
+//	[32 字节 MD5 头] [前缀块] [int32 对白数] [对白表] [8 字节间隔] [CG 表] [场景表]
+//
+// CG 表与场景表均无 int32 长度前缀，紧接在对白表和 8 字节间隔之后直到文件末尾。
+// 仅在剩余字节数与 8 + CgCount + SceneCount 精确吻合时识别，避免误判损坏文件。
+func parseUnprefixedGlobalSave(raw []byte, messageAt int, message []byte, messageEnd int, want GlobalExpectations) (*GlobalSave, bool) {
+	if want.CgCount <= 0 || want.SceneCount <= 0 {
+		return nil, false
+	}
+	cgStart := messageEnd + globalUnprefixedGapSize
+	cgEnd := cgStart + want.CgCount
+	sceneEnd := cgEnd + want.SceneCount
+	if cgStart < messageEnd || sceneEnd != len(raw) {
+		return nil, false
+	}
+	return &GlobalSave{
+		Header:           append([]byte(nil), raw[:globalHeaderSize]...),
+		Prefix:           append([]byte(nil), raw[globalHeaderSize:messageAt]...),
+		MessageRead:      append([]byte(nil), message...),
+		Gap:              append([]byte(nil), raw[messageEnd:cgStart]...),
+		CgUnlocked:       append([]byte(nil), raw[cgStart:cgEnd]...),
+		SceneUnlocked:    append([]byte(nil), raw[cgEnd:sceneEnd]...),
+		UnprefixedTables: true,
+	}, true
+}
+
+func (g *GlobalSave) encodeUnprefixed() []byte {
+	size := globalHeaderSize + len(g.Prefix) + 4 + len(g.MessageRead) + len(g.Gap) + len(g.CgUnlocked) + len(g.SceneUnlocked) + len(g.Tail)
+	out := make([]byte, 0, size)
+	header := g.Header
+	if len(header) != globalHeaderSize {
+		header = make([]byte, globalHeaderSize)
+		copy(header, g.Header)
+	}
+	out = append(out, header...)
+	out = append(out, g.Prefix...)
+	out = appendBlock(out, g.MessageRead)
+	out = append(out, g.Gap...)
+	out = append(out, g.CgUnlocked...)
 	out = append(out, g.SceneUnlocked...)
 	return append(out, g.Tail...)
 }

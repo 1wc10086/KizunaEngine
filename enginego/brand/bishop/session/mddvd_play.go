@@ -254,7 +254,9 @@ func (s *Session) mddvdClose() {
 // mddvdWords 读取 awords.xdt（整份 0xFF 异或）。
 //
 // 格式：首行混着 18 字节头 + 首条记录号，之后每条是 "aNN\n" + 6 个
-// 0..4 评级字节 + CP932 正文 + "\n"。评级第 i 字节对应第 i 名角色。
+// 0..4 评级字节 + 正文 + "\n"。评级第 i 字节对应第 i 名角色。
+// 原版正文为 CP932，汉化补丁可能改写为 GBK 或 UTF-8，因此合并全部正文
+// 统一探测编码，避免逐条短文本误判。
 func (s *Session) mddvdWords() []mddvdWord {
 	if s.res == nil {
 		return nil
@@ -274,7 +276,13 @@ func (s *Session) mddvdWords() []mddvdWord {
 		data[index] ^= 0xFF
 	}
 	lines := strings.Split(string(data), "\n")
-	words := make([]mddvdWord, 0, 96)
+	type rawMddvdWord struct {
+		id      string
+		ratings [6]int
+		text    []byte
+	}
+	rawWords := make([]rawMddvdWord, 0, 96)
+	probe := make([]byte, 0, 4096)
 	for index := 0; index+1 < len(lines); index++ {
 		line := strings.TrimSpace(strings.TrimSuffix(lines[index], "\r"))
 		line = line[strings.LastIndexAny(line, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f")+1:]
@@ -300,9 +308,25 @@ func (s *Session) mddvdWords() []mddvdWord {
 		if !valid {
 			continue
 		}
+		rawText := []byte(next[6:])
+		rawWords = append(rawWords, rawMddvdWord{
+			id:      line,
+			ratings: ratings,
+			text:    rawText,
+		})
+		probe = append(probe, rawText...)
+		probe = append(probe, 0)
+	}
+	if len(rawWords) == 0 {
+		return nil
+	}
+	encoding := textcodec.DetectTextEncoding(probe)
+	words := make([]mddvdWord, 0, len(rawWords))
+	for _, item := range rawWords {
 		words = append(words, mddvdWord{
-			ID: line, Ratings: ratings,
-			Text: strings.TrimSpace(textcodec.DecodeCP932([]byte(next[6:]))),
+			ID:      item.id,
+			Ratings: item.ratings,
+			Text:    strings.TrimSpace(textcodec.DecodeText(item.text, encoding)),
 		})
 	}
 	return words
