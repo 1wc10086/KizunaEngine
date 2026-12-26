@@ -508,6 +508,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         }
       },
     );
+    // bridge 在 open() 完成前就挂到 playerSessionProvider，
+    // 引擎真正 ready 后再同步一次，确保关闭原版消息框等开关可靠生效。
+    ref.listen<bool>(
+      playerProvider.select((value) => value.ready),
+      (previous, next) {
+        if (next && previous != true) {
+          final session = ref.read(playerSessionProvider);
+          if (session != null) {
+            final settings =
+                ref.read(appSettingsProvider).valueOrDefault;
+            session.setOption(
+                KzOption.showMessageFrame, settings.showMessageFrame);
+          }
+        }
+      },
+    );
     // 会话已存在时玩家改设置，也要把开关推给引擎（否则要退出重进才生效）。
     // 这条监听放在播放页而不是设置层：设置层 import 播放层会让两个 feature
     // 形成环，而且引擎没跑时这次调用本来就没有意义。

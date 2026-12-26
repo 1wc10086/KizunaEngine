@@ -37,7 +37,7 @@ class MessageBox extends StatelessWidget {
                   speaker,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         color: const Color(0xFFFFFFFF),
                         fontWeight: FontWeight.bold,
                       ),
@@ -45,10 +45,10 @@ class MessageBox extends StatelessWidget {
               ),
             Text(
               text,
-              style: Theme.of(context)
-                  .textTheme
-                  .bodyMedium
-                  ?.copyWith(color: const Color(0xFFFFFFFF)),
+              style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                    color: const Color(0xFFFFFFFF),
+                    height: 1.35,
+                  ),
             ),
           ],
         ),
