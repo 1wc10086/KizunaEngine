@@ -46,9 +46,14 @@ final class _SoloudVoice implements AudioVoice {
 
   @override
   bool disposed = false;
+
+  Timer? pcmTimer;
+  bool pcmStream = false;
+  bool pcmFilling = false;
 }
 
-class SoloudBackend implements AudioBackend {
+class SoloudBackend
+    implements AudioBackend, AudioPositionBackend, AudioSeekBackend, AudioTimelineBackend, AudioLoopBackend, AudioPanBackend, EnginePcmBackend {
   SoloudBackend({
     this.maxCachedSources = 24,
   });
@@ -64,6 +69,8 @@ class SoloudBackend implements AudioBackend {
   final Map<String, AudioSource> _sources = <String, AudioSource>{};
   final List<String> _order = <String>[];
   final Map<String, int> _active = <String, int>{};
+
+  final Set<_SoloudVoice> _pcmVoices = {};
 
   bool _ready = false;
   bool _closed = false;
@@ -117,6 +124,7 @@ class SoloudBackend implements AudioBackend {
     required bool loop,
     required bool stream,
     required bool paused,
+    Duration startAt = Duration.zero,
   }) async {
     if (!_ready || _closed) {
       return null;
@@ -125,18 +133,28 @@ class SoloudBackend implements AudioBackend {
     if (source == null || _closed) {
       return null;
     }
+    SoundHandle? handle;
     try {
-      final handle = SoLoud.instance.play(
+      final seek = startAt > Duration.zero;
+      // Seek before unpausing so the decoder never plays the file header or
+      // an earlier syllable while the script is starting at an offset.
+      handle = SoLoud.instance.play(
         source,
         volume: _clamp(volume),
         looping: loop,
-        paused: paused,
+        paused: paused || seek,
       );
       // SoLoud returns a handle even when it dropped the voice (voice cap).
       // Treating that as success would make the orchestrator believe the sample
       // is playing, so verify it before committing.
       if (!SoLoud.instance.getIsValidVoiceHandle(handle)) {
         return null;
+      }
+      if (seek) {
+        SoLoud.instance.seek(handle, startAt);
+        if (!paused) {
+          SoLoud.instance.setPause(handle, false);
+        }
       }
       _active[path] = (_active[path] ?? 0) + 1;
       return _SoloudVoice(
@@ -148,7 +166,136 @@ class SoloudBackend implements AudioBackend {
         paused: paused,
       );
     } catch (_) {
+      if (handle != null) {
+        try {
+          await SoLoud.instance.stop(handle);
+        } catch (_) {}
+      }
       return null;
+    }
+  }
+
+  @override
+  void setPan(AudioVoice voice, double pan) {
+    if (voice is! _SoloudVoice || voice.disposed || voice.handle == null) {
+      return;
+    }
+    try {
+      SoLoud.instance.setPan(voice.handle!, pan);
+    } catch (_) {
+      // A short sample can finish before the queued pan update arrives.
+    }
+  }
+
+  @override
+  bool configureTimeline(
+    AudioVoice voice, {
+    required double rate,
+    required Duration startAt,
+    required Duration loopStart,
+    required Duration loopEnd,
+  }) {
+    if (voice is! _SoloudVoice || voice.disposed || voice.handle == null) {
+      return false;
+    }
+    final handle = voice.handle!;
+    try {
+      if (rate != 1.0) {
+        SoLoud.instance.setRelativePlaySpeed(handle, rate);
+      }
+      if (voice.loop && loopEnd > loopStart) {
+        SoLoud.instance.setLoopPoint(handle, loopStart);
+        SoLoud.instance.setLoopEndPoint(handle, loopEnd);
+        return true;
+      }
+    } catch (_) {
+      // The voice can disappear if the device changed while opening it.
+    }
+    return false;
+  }
+
+  @override
+  Future<AudioVoice?> startPcm(
+    String path, {
+    required double volume,
+    required bool paused,
+    required EnginePcmReader reader,
+  }) async {
+    if (!_ready || _closed) {
+      return null;
+    }
+    AudioSource? source;
+    try {
+      source = SoLoud.instance.setBufferStream(
+        bufferingType: BufferingType.released,
+        bufferingTimeNeeds: 0.12,
+        sampleRate: 44100,
+        channels: Channels.stereo,
+        format: BufferType.s16le,
+        maxBufferSizeDuration: const Duration(seconds: 2),
+      );
+      // Prebuffer 200 ms to tolerate a slow bridge frame. A released stream
+      // discards played data and is refilled only below the target level.
+      final initial = await reader(path, 44100 * 4 ~/ 5);
+      if (initial.isEmpty || _closed) {
+        await SoLoud.instance.disposeSource(source);
+        return null;
+      }
+      SoLoud.instance.addAudioDataStream(source, initial);
+      final handle = SoLoud.instance.play(
+        source,
+        volume: _clamp(volume),
+        paused: paused,
+      );
+      final voice = _SoloudVoice(
+        path: path,
+        source: source,
+        handle: handle,
+        loop: true,
+        volume: _clamp(volume),
+        paused: paused,
+      )..pcmStream = true;
+      _pcmVoices.add(voice);
+      voice.pcmTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+        unawaited(_refillPcm(voice, reader));
+      });
+      return voice;
+    } catch (_) {
+      if (source != null) {
+        try {
+          await SoLoud.instance.disposeSource(source);
+        } catch (_) {}
+      }
+      return null;
+    }
+  }
+
+  Future<void> _refillPcm(_SoloudVoice voice, EnginePcmReader reader) async {
+    if (voice.disposed || voice.paused || voice.pcmFilling || _closed) {
+      return;
+    }
+    voice.pcmFilling = true;
+    try {
+      // SoLoud stores float32 stereo internally (8 bytes per frame).
+      final buffered = SoLoud.instance.getBufferSize(voice.source);
+      final missing = 44100 ~/ 4 - buffered ~/ 8;
+      if (missing <= 0) {
+        return;
+      }
+      final data = await reader(voice.path, missing * 4);
+      if (voice.disposed || _closed) {
+        return;
+      }
+      if (data.isEmpty) {
+        voice.pcmTimer?.cancel();
+        SoLoud.instance.setDataIsEnded(voice.source);
+      } else {
+        SoLoud.instance.addAudioDataStream(voice.source, data);
+      }
+    } catch (_) {
+      voice.pcmTimer?.cancel();
+    } finally {
+      voice.pcmFilling = false;
     }
   }
 
@@ -158,6 +305,19 @@ class SoloudBackend implements AudioBackend {
       return;
     }
     voice.disposed = true;
+    voice.pcmTimer?.cancel();
+    if (voice.pcmStream) {
+      _pcmVoices.remove(voice);
+      final handle = voice.handle;
+      voice.handle = null;
+      try {
+        if (handle != null) {
+          await SoLoud.instance.stop(handle);
+        }
+        await SoLoud.instance.disposeSource(voice.source);
+      } catch (_) {}
+      return;
+    }
     final handle = voice.handle;
     voice.handle = null;
     final count = (_active[voice.path] ?? 1) - 1;
@@ -190,6 +350,18 @@ class SoloudBackend implements AudioBackend {
   }
 
   @override
+  void setLooping(AudioVoice voice, bool loop, Duration start, Duration end) {
+    if (voice is! _SoloudVoice || voice.disposed || voice.handle == null) return;
+    try {
+      final handle = voice.handle!;
+      SoLoud.instance.setLoopPoint(handle, start);
+      SoLoud.instance.setLoopEndPoint(handle, end > start ? end : null);
+      SoLoud.instance.setLooping(handle, loop);
+      voice.loop = loop;
+    } catch (_) {}
+  }
+
+  @override
   void setPaused(AudioVoice voice, bool paused) {
     if (voice is! _SoloudVoice || voice.disposed) {
       return;
@@ -201,6 +373,40 @@ class SoloudBackend implements AudioBackend {
     }
     try {
       SoLoud.instance.setPause(handle, paused);
+    } catch (_) {}
+  }
+
+  @override
+  Duration? position(AudioVoice voice) {
+    if (voice is! _SoloudVoice || voice.disposed) {
+      return null;
+    }
+    final handle = voice.handle;
+    if (handle == null) {
+      return null;
+    }
+    try {
+      if (SoLoud.instance.getIsValidVoiceHandle(handle)) {
+        return SoLoud.instance.getPosition(handle);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Seek to [position] (same call [start] uses for its startAt offset).
+  /// Used by the orchestrator to emulate loop regions: when the playhead
+  /// passes the loop end it seeks back to the loop start.
+  @override
+  void seekTo(AudioVoice voice, Duration position) {
+    if (voice is! _SoloudVoice || voice.disposed) {
+      return;
+    }
+    final handle = voice.handle;
+    if (handle == null) {
+      return;
+    }
+    try {
+      SoLoud.instance.seek(handle, position);
     } catch (_) {}
   }
 
@@ -233,6 +439,9 @@ class SoloudBackend implements AudioBackend {
 
   @override
   Future<void> disposeAll() async {
+    for (final voice in _pcmVoices.toList()) {
+      await stop(voice);
+    }
     for (final source in _sources.values) {
       try {
         await SoLoud.instance.disposeSource(source);

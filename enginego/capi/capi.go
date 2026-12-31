@@ -39,11 +39,6 @@ type handle struct {
 	// 合成还在跑"；留着它是因为合成的互斥不再按品牌分支，入口自己取锁比依赖调用点可靠。
 	composeMu sync.Mutex
 	engine    core.Engine
-	// lastRunSig 是上一次回给宿主的文字覆盖层指纹。文字已经不再栅格进帧位图，
-	// 只改文字（逐字显示、悬停高亮）时位图可以完全不变，但宿主仍必须收到新的
-	// runs；只有 dirty=true 时宿主才会发布新帧，所以 runs 变化也要抬高 dirty。
-	lastRunSig uint64
-	runSigSet  bool
 }
 
 var (
@@ -215,7 +210,9 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 			wire.OpMovie,
 			wire.OpMovieDone,
 			wire.OpPromptDialog,
-			wire.OpPromptText:
+			wire.OpPromptText,
+			wire.OpPromptButton,
+			wire.OpPanelCommand:
 			return wire.BuildResponse(wire.StatusOK, seq, nil)
 		}
 		return respondError(seq, wire.StatusError, "engine: not open")
@@ -232,18 +229,23 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 		w.U32(7, uint32(info.EntryCount))
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 	case wire.OpStart:
-		entry := r.U32(8)
-		if _, err := e.Start(entry); err != nil {
+		step, err := e.Start(r.U32(8))
+		if err != nil {
 			return respondError(seq, wire.StatusError, err.Error())
 		}
 		w := wire.NewWriter()
 		w.Bool(1, true)
+		// 附带实际让出状态，宿主不必额外 Run 一帧来猜启动结果。
+		w.U32(10, uint32(step))
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 	case wire.OpRun:
 		budget := r.U32(9)
 		step, err := e.Run(budget)
 		if err != nil {
 			return respondError(seq, wire.StatusError, err.Error())
+		}
+		if raster, ok := e.(core.RasterFrameComposer); ok && r.Bool(1) {
+			return opRasterTick(e, raster, seq, r, step)
 		}
 		w := wire.NewWriter()
 		w.U32(10, uint32(step))
@@ -313,7 +315,25 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 	case wire.OpSave:
 		slot := r.U32(11)
 		title := r.Str(24)
-		if err := e.Save(slot, title); err != nil {
+		var err error
+		if saver, ok := e.(core.SlotMediaSaver); ok {
+			var audio []core.AudioPosition
+			var movies []core.PlaybackMoviePosition
+			r.Each(wire.FieldSaveAudioPositions, func(item *wire.Reader) {
+				audio = append(audio, core.AudioPosition{
+					Channel: item.U32(3), Serial: item.U32(wire.FieldAudioSerial), PositionMS: item.U32(131),
+				})
+			})
+			r.Each(wire.FieldPlaybackMovie, func(item *wire.Reader) {
+				movies = append(movies, core.PlaybackMoviePosition{
+					Serial: item.U32(69), PositionMS: item.U32(131), Loops: item.U32(3),
+				})
+			})
+			err = saver.SaveWithMedia(slot, title, audio, movies)
+		} else {
+			err = e.Save(slot, title)
+		}
+		if err != nil {
 			return respondError(seq, wire.StatusError, err.Error())
 		}
 		w := wire.NewWriter()
@@ -327,6 +347,9 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 		}
 		w := wire.NewWriter()
 		w.U32(10, uint32(step))
+		if _, ok := e.(core.SlotMediaSaver); ok {
+			writePlaybackMovies(w, e)
+		}
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 	case wire.OpAssetSize:
 		path := r.Str(1)
@@ -344,6 +367,15 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 	case wire.OpFrame:
 		return opFrame(e, seq)
+	case wire.OpPlaybackFrame:
+		return opPlaybackFrame(e, seq, r)
+	case wire.OpDrawList:
+		// GPU 合成清单：只有实现 DrawListReporter 的引擎（yuris）会返回内容，
+		// 其余品牌返回空响应体，宿主自动退回 OpCompose 位图路径。
+		return opDrawList(e, seq, r)
+	case wire.OpBakeTexture:
+		// 按需取单张纹理像素（零拷贝写进宿主缓冲）。
+		return opBakeTexture(e, seq, r)
 	case wire.OpAudio:
 		audio := e.Audio()
 		w := wire.NewWriter()
@@ -361,6 +393,9 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 				sub.List(0, func(item *wire.Writer) {
 					item.Str(20, choices[i].Name)
 					item.I32(34, choices[i].Value)
+					if choices[i].Disabled {
+						item.Bool(35, true)
+					}
 				})
 			}
 		})
@@ -396,6 +431,12 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 		w := wire.NewWriter()
 		w.Bool(1, prompter.SubmitName(value))
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
+	case wire.OpPromptButton:
+		w := wire.NewWriter()
+		if receiver, ok := e.(core.PromptButtonReceiver); ok {
+			w.Bool(1, receiver.SubmitPromptButton(r.U32(3), r.U32(11)))
+		}
+		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 	case wire.OpSubmitYesNo:
 		prompter, ok := e.(core.YesNoPrompter)
 		if !ok {
@@ -409,7 +450,11 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 		if !ok {
 			return wire.BuildResponse(wire.StatusOK, seq, nil)
 		}
-		notifier.NotifyAudioCompleted(r.Str(1), r.Bool(2), r.U32(3))
+		if tagged, ok := e.(core.SerialAudioNotifier); ok && r.U32(wire.FieldAudioSerial) != 0 {
+			tagged.NotifyAudioInstanceCompleted(r.Str(1), r.Bool(2), r.U32(3), r.U32(wire.FieldAudioSerial))
+		} else {
+			notifier.NotifyAudioCompleted(r.Str(1), r.Bool(2), r.U32(3))
+		}
 		w := wire.NewWriter()
 		w.Bool(1, true)
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
@@ -572,6 +617,13 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 			}
 		})
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
+	case wire.OpCheckpoint:
+		if checkpoint, ok := e.(core.Checkpointer); ok {
+			if err := checkpoint.Checkpoint(); err != nil {
+				return respondError(seq, wire.StatusError, err.Error())
+			}
+		}
+		return wire.BuildResponse(wire.StatusOK, seq, nil)
 	case wire.OpSetOption:
 		setter, ok := e.(core.OptionSetter)
 		if !ok {
@@ -591,6 +643,35 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 			return respondError(seq, wire.StatusError, err.Error())
 		}
 		w := wire.NewWriter()
+		w.U32(10, uint32(step))
+		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
+	case wire.OpPanelCommand:
+		w := wire.NewWriter()
+		w.Bool(1, true)
+		step := core.StepContinue
+		switch r.U32(57) {
+		case 1: // 打开引擎自绘历史（classic 有 OpenBacklog 方法，其余子引擎忽略）
+			if b, ok := e.(interface{ OpenBacklog() }); ok {
+				b.OpenBacklog()
+			}
+		case 2: // 关闭当前非模态面板
+			if c, ok := e.(interface{ ClosePanel() (core.Step, error) }); ok {
+				st, err := c.ClosePanel()
+				if err != nil {
+					return respondError(seq, wire.StatusError, err.Error())
+				}
+				step = st
+			}
+		case 3: // 系统返回键分层导航：consumed=false 表示可交给宿主确认退出
+			if b, ok := e.(interface{ HandleBack() (bool, core.Step, error) }); ok {
+				consumed, st, err := b.HandleBack()
+				if err != nil {
+					return respondError(seq, wire.StatusError, err.Error())
+				}
+				w.Bool(1, consumed)
+				step = st
+			}
+		}
 		w.U32(10, uint32(step))
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 	case wire.OpWheel:
@@ -651,6 +732,12 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 		w := wire.NewWriter()
 		w.Str(68, exposer.CurrentMovie())
 		w.U32(69, uint32(exposer.MovieSerial()))
+		// f117 = 影片音轨增益（0..1）。只有实现 MovieGainExposer 的品牌才写；
+		// 宿主未读到该字段时按 1.0（满音量）——原引擎 `MOVIE[VOLUME]` 缺省
+		// 就是 256，与 1.0 等价。
+		if gain, ok := e.(core.MovieGainExposer); ok && gain != nil {
+			w.F64(117, gain.MovieAudioGain())
+		}
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 	case wire.OpPromptDialog:
 		w := wire.NewWriter()
@@ -658,6 +745,9 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 			dialog := exposer.PromptDialog()
 			w.Bool(1, dialog.Active)
 			w.Bool(2, dialog.YesNo)
+			if dialog.Serial != 0 {
+				w.U32(3, dialog.Serial)
+			}
 			w.Str(93, dialog.Title)
 			w.Str(94, dialog.Prompt)
 			w.Str(95, dialog.Edit)
@@ -666,6 +756,12 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 				for i := range dialog.Buttons {
 					sub.List(0, func(item *wire.Writer) {
 						item.Str(98, dialog.Buttons[i].ID)
+						if label := dialog.Buttons[i].Label; label != "" {
+							item.Str(102, label)
+						}
+						if dialog.Buttons[i].Code != 0 {
+							item.U32(3, dialog.Buttons[i].Code)
+						}
 						item.I32(13, dialog.Buttons[i].X)
 						item.I32(14, dialog.Buttons[i].Y)
 						item.I32(99, dialog.Buttons[i].W)
@@ -674,6 +770,9 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 				}
 			})
 			w.Str(101, dialog.Title)
+			w.U32(132, uint32(max(dialog.MaxLength, 0)))
+			w.U32(133, uint32(max(dialog.DefaultButton, 0)))
+			w.U32(134, uint32(max(dialog.Icon, 0)))
 		} else {
 			w.Bool(1, false)
 		}
@@ -685,7 +784,28 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 		w := wire.NewWriter()
 		w.Bool(1, true)
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
+	case wire.OpMoviePixels:
+		w := wire.NewWriter()
+		if reporter, ok := e.(core.PlaybackSurfaceMovieReporter); ok {
+			width, height := int(r.U32(2)), int(r.U32(3))
+			address, size := r.U64(15), int(r.U32(16))
+			if width > 0 && height > 0 && width <= 4096 && height <= 4096 &&
+				size == width*height*4 && address != 0 {
+				pixels := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(nil), address)), size)
+				w.Bool(1, reporter.SubmitMoviePixels(r.U32(69), r.U32(131), r.U32(11), width, height, pixels))
+			}
+		}
+		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 	case wire.OpMovieDone:
+		if movies, ok := e.(core.PlaybackMovieReporter); ok && r.U32(69) != 0 {
+			step, err := movies.FinishPlaybackMovie(r.U32(69))
+			if err != nil {
+				return respondError(seq, wire.StatusError, err.Error())
+			}
+			w := wire.NewWriter()
+			w.U32(10, uint32(step))
+			return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
+		}
 		// 宿主播完影片后回调。清状态与"接下来往哪走"都由引擎一次做完
 		// （FinishMovie 内部幂等地清掉影片状态），宿主不需要知道有两种结局。
 		var step core.Step
@@ -725,13 +845,37 @@ func opFrame(e core.Engine, seq uint32) []byte {
 		step = reporter.CurrentStep()
 	}
 	w := wire.NewWriter()
+	writeFrameSnapshot(w, e, step)
+	return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
+}
+
+func writeFrameSnapshot(w *wire.Writer, e core.Engine, step core.Step) {
 	w.U32(10, uint32(step))
 	writeTextField(w, e.Text())
 	writeStateFields(w, e.State())
 	writeAudioList(w, e.Audio())
-	// 文字覆盖层与这一帧一起返回：宿主合成完帧后立刻知道该往哪儿画字，
-	// 不需要再排一次 RPC（文字坐标只对刚合成的那一帧有效）。
+	writePlaybackMovies(w, e)
 	writeTextRuns(w, e)
+}
+
+func opRasterTick(e core.Engine, raster core.RasterFrameComposer, seq uint32, r *wire.Reader, step core.Step) []byte {
+	w := wire.NewWriter()
+	dirty := true
+	if size := r.U32(16); size != 0 {
+		info := e.Info()
+		dst := unsafe.Add(unsafe.Pointer(nil), r.U64(15))
+		w.U32(115, uint32(info.Width))
+		w.U32(116, uint32(info.Height))
+		if int(r.U32(113)) == info.Width && int(r.U32(114)) == info.Height {
+			var err error
+			dirty, err = raster.ComposeFrame(dst, int(size))
+			if err != nil {
+				return respondError(seq, wire.StatusError, err.Error())
+			}
+		}
+	}
+	w.Bool(17, dirty)
+	writeFrameSnapshot(w, e, step)
 	return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 }
 
@@ -745,7 +889,12 @@ func writeTextRuns(w *wire.Writer, e core.Engine) {
 	if !ok || reporter == nil {
 		return
 	}
-	runs := reporter.TextRuns()
+	writeTextRunsFrom(w, reporter.TextRuns())
+}
+
+// writeTextRunsFrom encodes a detached run list; split out so the wire contract
+// can be tested without constructing a full core.Engine.
+func writeTextRunsFrom(w *wire.Writer, runs []core.TextRun) {
 	w.List(104, func(sub *wire.Writer) {
 		for i := range runs {
 			sub.List(0, func(item *wire.Writer) {
@@ -755,10 +904,93 @@ func writeTextRuns(w *wire.Writer, e core.Engine) {
 				item.I32(106, runs[i].Size)
 				item.U32(107, runs[i].Color)
 				item.U32(108, runs[i].Outline)
+				// These are additive YU-RIS fields; existing clients may ignore them.
+				if runs[i].HasColor2 {
+					item.U32(123, runs[i].Color2)
+					item.Bool(124, true)
+				}
+				if runs[i].Gradation != 0 {
+					item.U32(125, runs[i].Gradation)
+				}
+				if runs[i].StrokeWidth > 0 {
+					item.U32(126, runs[i].StrokeColor)
+					item.I32(127, runs[i].StrokeWidth)
+				}
+				if runs[i].ShadowX != 0 || runs[i].ShadowY != 0 || runs[i].ShadowColor != 0 {
+					item.I32(128, runs[i].ShadowX)
+					item.I32(129, runs[i].ShadowY)
+					item.U32(130, runs[i].ShadowColor)
+				}
 				item.I32(109, runs[i].Shadow)
 				item.U32(110, runs[i].Align)
+
 				item.I32(111, runs[i].Width)
+				if runs[i].ClipWidth > 0 {
+					item.I32(167, runs[i].ClipWidth)
+				}
+				if mask := runs[i].RevealMask; mask != nil && len(mask.Bands) != 0 {
+					item.List(168, func(list *wire.Writer) {
+						for _, band := range mask.Bands {
+							list.List(0, func(entry *wire.Writer) {
+								entry.I32(1, band.Left)
+								entry.I32(2, band.Right)
+								entry.U32(3, uint32(band.Opacity))
+							})
+						}
+					})
+				}
 				item.Bool(112, runs[i].Bold)
+				if runs[i].FontFamily != "" {
+					item.Str(145, runs[i].FontFamily)
+				}
+				// 118..122：外字图像（见 core.TextRun 的 ImageAsset 注释）。
+				// 只有真的时外字才写，普通文字保持空串 —— 宿主按串空判型。
+				if runs[i].ImageAsset != "" {
+					item.Str(118, runs[i].ImageAsset)
+					item.I32(119, runs[i].ImageWidth)
+					item.I32(120, runs[i].ImageHeight)
+					item.U32(121, runs[i].ImageTint)
+					item.Bool(122, runs[i].ImageHasTint)
+				}
+				// 146..148：旋转/透明/竖排（Siglus 文字对象）。只在非默认时
+				// 写出，稳态帧仍保持紧凑；旧宿主忽略未知字段。
+				if runs[i].Rotation != 0 {
+					item.F64(146, runs[i].Rotation)
+				}
+				if runs[i].HasAlpha {
+					item.F64(147, float64(runs[i].Alpha))
+				}
+				if runs[i].Vertical {
+					item.Bool(148, true)
+				}
+				// 149..153: composite sorter and WIPE band (Siglus ordered text).
+				// Absent values read as zero / "no wipe", so old hosts stay intact.
+				if runs[i].Order != 0 {
+					item.I32(149, runs[i].Order)
+				}
+				if runs[i].Layer != 0 {
+					item.I32(150, runs[i].Layer)
+				}
+				if runs[i].WipeOrder != 0 {
+					item.I32(151, runs[i].WipeOrder)
+				}
+				if runs[i].WipeLayer != 0 {
+					item.I32(152, runs[i].WipeLayer)
+				}
+				if runs[i].WipePartition != 0 {
+					item.I32(153, runs[i].WipePartition)
+				}
+				if runs[i].WipeOld {
+					item.Bool(154, true)
+				}
+				// 155/156: DFS ordinal and "before the op at that ordinal"
+				// (Siglus exact text/sprite interleaving).
+				if runs[i].Seq != 0 {
+					item.I32(155, runs[i].Seq)
+				}
+				if runs[i].SeqBefore {
+					item.Bool(156, true)
+				}
 			})
 		}
 	})
@@ -800,17 +1032,8 @@ func opCompose(h *handle, seq uint32, r *wire.Reader) []byte {
 			}
 		}
 	}
-	// 文字覆盖层指纹：位图不变但文字变了（逐字显示）时，宿主也必须发布一帧。
-	// 这里没有让每个品牌各自维护"文字是否变化"，因为文字来源横跨舞台、对话框和
-	// 菜单，任何一处漏判都会表现为"文字卡住不动"；在协议边界统一比较一次最可靠。
-	if reporter, ok := e.(core.TextRunReporter); ok && reporter != nil {
-		sig := core.TextRunSignature(reporter.TextRuns())
-		if !h.runSigSet || sig != h.lastRunSig {
-			h.lastRunSig = sig
-			h.runSigSet = true
-			dirty = true
-		}
-	}
+	// dirty 只说明位图已写入。文字独立返回，宿主可以只重绘文字，
+	// 不必回拷或解码这次没有写入的那块像素缓冲。
 	w := wire.NewWriter()
 	w.Bool(17, dirty)
 	writeTextRuns(w, e)
@@ -836,6 +1059,7 @@ func writeStateFields(w *wire.Writer, st core.State) {
 	w.Bool(47, st.AwaitingName)
 	w.Bool(92, st.PromptIsYesNo)
 	w.Bool(103, st.EnginePrompt)
+	w.U32(132, st.PromptMaxLength)
 	w.Bool(48, st.BackLogActive)
 	w.Bool(49, st.ReplayActive)
 	w.U32(60, st.InstructionStart)
@@ -851,6 +1075,7 @@ func writeStateFields(w *wire.Writer, st core.State) {
 	w.Bool(89, st.CeaseSkip)
 	w.Bool(90, st.SkipUnread)
 	w.U32(91, uint32(st.AutoWait))
+	w.U32(165, st.PlaybackModes)
 }
 
 func writeAudioList(w *wire.Writer, audio []core.AudioEvent) {
@@ -865,6 +1090,26 @@ func writeAudioList(w *wire.Writer, audio []core.AudioEvent) {
 				item.U32(69, audio[i].Group)
 				item.StrList(70, audio[i].Names)
 				item.U32(71, audio[i].Frames)
+				if audio[i].Paused {
+					item.Bool(wire.FieldAudioPaused, true)
+				}
+				if audio[i].Serial != 0 {
+					item.U32(wire.FieldAudioSerial, audio[i].Serial)
+				}
+				if audio[i].StartMS != 0 {
+					item.U32(131, audio[i].StartMS)
+				}
+				// 150..153：循环区间/淡入/倍速（加法字段，旧宿主忽略）。
+				if audio[i].HasLoopRegion {
+					item.U32(wire.FieldAudioLoopStartMS, audio[i].LoopStartMS)
+					item.U32(wire.FieldAudioLoopEndMS, audio[i].LoopEndMS)
+				}
+				if audio[i].FadeInMS != 0 {
+					item.U32(wire.FieldAudioFadeInMS, audio[i].FadeInMS)
+				}
+				if audio[i].Rate != 0 && audio[i].Rate != 1 {
+					item.F64(wire.FieldAudioRate, audio[i].Rate)
+				}
 			})
 		}
 	})
@@ -913,52 +1158,83 @@ func opOpen(h *handle, seq uint32, r *wire.Reader) []byte {
 			}
 		}
 	}
-	// 日志与音频物化一样按游戏目录哈希隔离：同一部游戏固定路径，
-	// 不同游戏不会互相覆盖；播放页注释里的 <cache>/kizuna/<md5>/engine.log
-	// 就是这个路径。找不到数据目录时退回缓存根，至少保证有日志。
+	var selected core.Brand
+	if id != "" {
+		b, ok := core.Find(id)
+		if !ok {
+			core.Logf("engine: unknown brand %q for dir %s", id, dir)
+			return respondError(seq, wire.StatusError, "engine: unknown brand: "+id)
+		}
+		selected = b
+	} else {
+		b, ok := core.Detect(dir)
+		if !ok {
+			core.Logf("engine: no brand matches directory: %s", dir)
+			return respondError(seq, wire.StatusNotFound, "engine: no brand matches directory: "+dir)
+		}
+		selected = b
+		id = b.ID()
+	}
+	// Auto-detection and explicit opens must agree on the log location.
+	// Wait for brand selection before creating any host cache directories.
 	if cacheDir != "" {
 		logDir := cacheDir
 		if data, ok := library.FindDataDirectory(dir); ok {
 			logDir = core.GameCacheDir(cacheDir, data)
 		}
-		installLogger(filepath.Join(logDir, "engine.log"))
+		if logDir != "" {
+			installLogger(filepath.Join(logDir, "engine.log"))
+		} else {
+			installLogger("")
+		}
 	}
 	var e core.Engine
-	if id != "" {
-		b, ok := core.Find(id)
-		if !ok {
-			return respondError(seq, wire.StatusError, "engine: unknown brand: "+id)
-		}
-		e = b.New()
+	if factory, ok := selected.(core.DirectoryEngineFactory); ok {
+		e = factory.NewForDirectory(dir)
 	} else {
-		b, ok := core.Detect(dir)
-		if !ok {
-			return respondError(seq, wire.StatusNotFound, "engine: no brand matches directory: "+dir)
-		}
-		e = b.New()
+		e = selected.New()
 	}
 	h.engine = e
 	var (
 		info core.Info
 		err  error
 	)
-	if extras, ok := e.(core.OpenerExtras); ok {
+	if launch, ok := e.(core.YurisLaunchOpener); ok {
+		info, err = launch.OpenWithYurisOptions(dir, extraDirs, cacheDir, core.YurisLaunchOptions{
+			Patch:             r.Str(wire.FieldYurisPatch),
+			DefaultFontFamily: r.Str(wire.FieldYurisFontFamily),
+			InitialFPS:        r.U32(wire.FieldYurisInitialFPS),
+		})
+	} else if extras, ok := e.(core.OpenerExtras); ok {
 		info, err = extras.OpenExtras(dir, extraDirs, cacheDir)
 	} else {
 		info, err = e.Open(dir)
 	}
 	if err != nil {
+		core.Logf("engine: open failed brand=%q dir=%s err=%v", id, dir, err)
 		return respondError(seq, wire.StatusError, err.Error())
 	}
-	// 引擎打开完成（脚本、配置、目录索引都已装载）：这是进程里最集中的一次性分配
-	// 段，此时把浮动垃圾交还给 OS，进游戏后就不再需要完整的 STW 回收，见 core/gc.go。
-	core.ReleaseMemory()
+	core.Logf("engine: opened brand=%q title=%q %dx%d version=%q", id, info.Title, info.Width, info.Height, info.Version)
+	// 不在首帧的同步路径上强制全量 GC；原生引擎已有进程级内存预算。
 	w := wire.NewWriter()
 	w.Bool(1, true)
 	w.U32(2, uint32(info.Width))
 	w.U32(3, uint32(info.Height))
 	w.Str(4, info.Title)
 	w.Str(5, info.Version)
+	w.Str(44, id)
+	// 子引擎变体（如 "kaguya-classic"）放进 OpOpen 空闲字段 f8：
+	// brandId 同为 "kaguya" 时宿主仍需区分 classic / gamesys / VRM 三套子引擎，
+	// 不能把 classic 的引擎自绘策略强加给带改名框的 VRM 会话。
+	if v, ok := e.(interface{ EngineVariant() string }); ok {
+		w.Str(8, v.EngineVariant())
+	}
+	if _, ok := e.(core.RasterFrameComposer); ok {
+		w.Bool(wire.FieldRasterFrames, true)
+	}
+	if _, ok := e.(core.PlaybackFrameDriver); ok {
+		w.Bool(wire.FieldPlaybackFrames, true)
+	}
 	return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 }
 

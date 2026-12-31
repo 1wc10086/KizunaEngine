@@ -1,0 +1,7 @@
+{
+  global:
+    KzcEngine*;
+    Java_com_kizuna_engine_KrkrTextureChannel_*;
+  local:
+    *;
+};

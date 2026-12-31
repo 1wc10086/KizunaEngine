@@ -9,9 +9,11 @@ package session
 import (
 	"sort"
 	"strings"
+	"time"
 
 	"kizuna/enginego/brand/tmrhiro/grd"
 	"kizuna/enginego/brand/tmrhiro/stage"
+	"kizuna/enginego/brand/tmrhiro/vm"
 	"kizuna/enginego/core"
 )
 
@@ -92,6 +94,44 @@ func (s *Session) SelectFrame(name string) (core.Frame, bool) {
 	return core.Frame{Width: img.Width, Height: img.Height, Pixels: img.Pixels}, true
 }
 
+// playGalleryBGM 播放 MUSIC GALLERY 选中行的曲目。
+//
+// 曲目格子（op4/0x64 的 kind 30）给的是音频资源名（BGM01…），不是标签：
+// 原来的实现把它当标签交给脚本，脚本里没有同名标签，于是"点了没反应"。
+// 原版的鉴赏页就是引擎直接按资源名起播，这里同样走引擎的音频事件：
+// 通道 1 = BGM（与 op3/0x00 一致），循环播放，音量按设置里的 BGM 档。
+//
+// 同一首再点一次不重启：原版不会因为重复点击把曲子从头播放（玩家点两下
+// 听感会断）。要换曲直接发新事件即可，宿主侧按通道替换。
+func (s *Session) playGalleryBGM(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	name := strings.TrimSpace(names[0])
+	if name == "" || s.set == nil {
+		return
+	}
+	if s.galleryBGM == name {
+		return
+	}
+	if len(s.set.EntryOrEmpty(name)) == 0 {
+		core.Logf("tmrhiro: MUSIC GALLERY 缺少曲目 %q", name)
+		return
+	}
+	s.galleryBGM = name
+	s.enqueueAudio(vm.Audio{Kind: 0, Name: name, Volume: 1, Loop: true, Channel: 1})
+}
+
+// stopGalleryBGM 停止鉴赏页的曲目（kind 31 的 STOP 行）。
+func (s *Session) stopGalleryBGM() {
+	if s.galleryBGM == "" {
+		return
+	}
+	s.galleryBGM = ""
+	s.bgm = ""
+	s.pending = append(s.pending, core.AudioEvent{Kind: 3, Channel: 1})
+}
+
 // SetPreview 保存宿主传来的预览图（原版鉴赏页右下角的“预览框”）。
 func (s *Session) SetPreview(frame core.Frame) { s.preview = frame }
 
@@ -155,11 +195,19 @@ func (s *Session) SceneUnlocked(index int) bool {
 }
 
 // unlockCG 记录一张 CG 已解锁（剧本切到该图时调用）。
+//
+// 解锁位必须**落盘**：原版写进全局存档，退出再进図鑑仍然是开着的。
+// 以前只在内存里改集合，玩家关掉游戏再进来データ閲覧又变回全 NO DATA，
+// 表现就是“明明看过 CG，达成率一直是 0%”。
 func (s *Session) unlockCG(name string) {
 	if name == "" || s.unlockedCG == nil {
 		return
 	}
+	if s.unlockedCG[name] {
+		return
+	}
 	s.unlockedCG[name] = true
+	s.markProgressDirty()
 }
 
 // unlockScene 按脚本名解锁场景（场景回想列表用的是脚本名）。
@@ -168,42 +216,116 @@ func (s *Session) unlockScene(scriptName string) {
 		return
 	}
 	for i, name := range s.sceneList {
-		if name == scriptName {
-			s.unlockedScene[i] = true
+		if name != scriptName {
+			continue
 		}
+		if s.unlockedScene[i] {
+			return
+		}
+		s.unlockedScene[i] = true
+		s.markProgressDirty()
 	}
 }
 
-// isEventCG 判断一个 fm_ 宏是"整屏事件 CG"还是"立绘"。
+// markProgressDirty 记下“解锁集变了”。
 //
-// 命名规则来自本作的资源表：事件 CG 的宏是 fm_<字母><两位数字>_<四位序号>
-// （A/B/C/D/E/F 组），立绘是 fm_Z01_0001 / fm_Z02_0001 这类 Z 组。
-// 用字母段而不是"资源尺寸"判断：尺寸要解图才知道，而这条记录出现时
-// 正好在合成线程的临界区外，解图会把第一次切 CG 拖慢一帧。
+// 不逐次写盘：H 场景里每换一张 CG 都会解锁，一次写 700 多项 JSON 会让
+// 合成线程卡顿。改为“最多每 5 秒刷一次”，并在 Close/离开标题时强制刷。
+func (s *Session) markProgressDirty() {
+	s.progressDirty = true
+	now := time.Now()
+	if now.Sub(s.progressFlushedAt) < 5*time.Second {
+		return
+	}
+	s.progressFlushedAt = now
+	s.progressDirty = false
+	s.saveSettings()
+}
+
+// flushProgress 强制把解锁集写盘（Close/回标题/存档时调用）。
+func (s *Session) flushProgress() {
+	if !s.progressDirty {
+		return
+	}
+	s.progressDirty = false
+	s.progressFlushedAt = time.Now()
+	s.saveSettings()
+}
+
+// isEventCG 判断一个 fm_ 宏是“整屏事件 CG”还是“立绘”。
+//
+// 两者的命名区别只在第 7 个字符（下标 6）：
+//
+//	事件 CG：fm_A02_0001 / fm_C01_0001     → 下标 6 是 '_'
+//	立绘宏：fm_C01a_01_0_0_0_01            → 下标 6 是 'a'
+//
+// 早期实现只看下标 3（A..F）与 4/5 的两位数字，fm_C01a 完全满足这两条，
+// 于是立绘被当成“全屏 CG”贴到 CG 层（1000x2048 不缩放、居中压住画面），
+// 同时还被写进 CG 解锁集——剧情里立绘一出现，鉴赏达成率就开始乱涨。
 func isEventCG(name string) bool {
-	if len(name) < 6 || name[:3] != "fm_" {
+	if len(name) < 8 || name[:3] != "fm_" {
 		return false
 	}
 	switch name[3] {
 	case 'A', 'B', 'C', 'D', 'E', 'F':
-		return true
+	default:
+		return false
 	}
-	return false
+	if name[4] < '0' || name[4] > '9' || name[5] < '0' || name[5] > '9' {
+		return false
+	}
+	return name[6] == '_'
 }
 
 // galleryPercent 返回 CG 鉴赏的达成率（0..100）。
 //
-// 原版把"已解锁的 CG 数 / 总数"算成百分比显示在 CGMODE 页右上角。
-// 场景回想（HSC）与 BGM 页共用同一个数字（本作底图上三页都是「達成率」）。
+// 原版按“格子”算：每个格子里是同一组 CG 的若干变体（fm_A01_0001…0012），
+// 只要该格任意一张解锁，整格就算达成。用 727 个变体作分母会让一页 20 格
+// 的达成率永远停在个位数，与底图上的百分比对不上。
 func (s *Session) galleryPercent() int {
-	if len(s.cgList) == 0 {
+	cellNames := s.cgCellNames()
+	if len(cellNames) == 0 {
 		return 0
 	}
 	unlocked := 0
-	for _, name := range s.cgList {
-		if s.unlockedCG[name] {
-			unlocked++
+	for _, names := range cellNames {
+		for _, name := range names {
+			if s.unlockedCG[name] {
+				unlocked++
+				break
+			}
 		}
 	}
-	return unlocked * 100 / len(s.cgList)
+	return unlocked * 100 / len(cellNames)
+}
+
+// cgCellNames 把 _var 的 [HCG] 名单按“格子”分组（fm_A02_0001 → 组 A02）。
+//
+// 分组顺序保留名单里的原始顺序：鉴赏页的格子位置就是照这个顺序铺的，
+// 打乱顺序会让“已解锁的格子”与缩略图错位。
+func (s *Session) cgCellNames() [][]string {
+	if len(s.cgList) == 0 {
+		return nil
+	}
+	cells := make([][]string, 0, 96)
+	index := make(map[string]int, 96)
+	for _, name := range s.cgList {
+		key := cgCellKey(name)
+		if pos, ok := index[key]; ok {
+			cells[pos] = append(cells[pos], name)
+			continue
+		}
+		index[key] = len(cells)
+		cells = append(cells, []string{name})
+	}
+	return cells
+}
+
+// cgCellKey 取格子键：事件 CG 用组号（fm_A02_0001 → A02），
+// 其余（BGM/立绘）退回完整名字，保证每个条目至少独占一格。
+func cgCellKey(name string) string {
+	if !isEventCG(name) {
+		return name
+	}
+	return name[3:6]
 }

@@ -36,7 +36,6 @@ import (
 	"strconv"
 	"strings"
 
-	"kizuna/enginego/core/textcodec"
 )
 
 // op 值是记录头里的第一个 u16，按“命令组”分：
@@ -58,15 +57,23 @@ type Record struct {
 	Index int    // 记录号（存档存它）
 	Op    uint16 // 命令组
 	Arg   uint16 // 子命令
-	Raw   []byte // 还原后的参数（CP932 文本或 ASCII 名字）
+	Raw   []byte // 还原后的参数（CP932/UTF-8 文本或 ASCII 名字）
+	// Format 区分新世代二进制记录与旧世代文本记录。零值 = FormatBinary，
+	// 老代码不需要改；文本记录由 text.go 解析后填 FormatText。
+	Format Format
+	// Cmd 是旧世代文本容器的原始单字节命令码；二进制记录为 0。
+	Cmd byte
+	// Fields 是文本记录按逗号/空格切开的已解码字段；二进制记录为 nil。
+	Fields []string
 }
 
-// Text 把参数按 CP932 解成 UTF-8。
+// Text 把参数按 UTF-8/CP932 解成字符串。
 func (r *Record) Text() string { return DecodeText(r.Raw) }
 
 // Script 是一个已解析的剧本。
 type Script struct {
 	Name    string
+	Format  Format
 	Records []Record
 	Labels  map[string]int
 	// Title 来自 op 5 arg 0x51（章节标题），存档列表显示用。
@@ -112,17 +119,39 @@ func IsScript(data []byte) bool {
 }
 
 // Parse 解析一个 .sct。
+//
+// 先按新世代（长度前缀）判断，失败后再按旧世代（NUL 分隔）判断：
+// 两部世代的作品共用 srp.pac 命名，不能靠文件名区分，只能看容器结构。
 func Parse(name string, data []byte) (*Script, error) {
+	if IsTextScript(data) && !IsScript(data) {
+		return ParseText(name, data)
+	}
 	if !IsScript(data) {
 		return nil, fmt.Errorf("tmrhiro/script: %s 不是 .sct", name)
 	}
 	count := int(binary.LittleEndian.Uint32(data[0:4]))
-	s := &Script{Name: name, Records: make([]Record, 0, count), Labels: make(map[string]int, 64)}
+	s := &Script{Name: name, Format: FormatBinary, Records: make([]Record, 0, count), Labels: make(map[string]int, 64)}
+	// 翻译工具可能去掉 nibble 交换、但保留长度前缀；先看第一条记录的
+	// op 是否落在 0..5，判断是否需要 rot。原版 chunk 交换后 op 一定是
+	// 0..5，未交换的 UTF-8 翻译文件则不是。
+	rotate := true
+	if count > 0 && len(data) >= 6 {
+		ln := int(binary.LittleEndian.Uint16(data[4:6]))
+		if ln >= 4 && 6+ln <= len(data) {
+			opRot := binary.LittleEndian.Uint16(rot4Slice(data[6 : 6+ln])[0:2])
+			if opRot > 5 {
+				rotate = false
+			}
+		}
+	}
 	pos := 4
 	for i := 0; i < count; i++ {
 		ln := int(binary.LittleEndian.Uint16(data[pos : pos+2]))
 		pos += 2
-		chunk := rot4Slice(data[pos : pos+ln])
+		chunk := data[pos : pos+ln]
+		if rotate {
+			chunk = rot4Slice(chunk)
+		}
 		pos += ln
 		op := binary.LittleEndian.Uint16(chunk[0:2])
 		arg := binary.LittleEndian.Uint16(chunk[2:4])
@@ -158,12 +187,15 @@ func (s *Script) Label(name string) int {
 	return -1
 }
 
-// DecodeText 把 CP932 字节解成 UTF-8。
+// DecodeText 把剧本字符串解成 UTF-8。
+//
+// 原版是 CP932；翻译工作流会把同一个字段写成 UTF-8。严格 UTF-8 判定是
+// 可靠的：合法的 CP932 双字节文本几乎不会同时是合法 UTF-8，反之亦然。
 func DecodeText(raw []byte) string {
 	if len(raw) == 0 {
 		return ""
 	}
-	return textcodec.Decode("cp932", raw)
+	return DecodeTextAuto(raw)
 }
 
 // SplitText 按逗号拆文本字段，最多 want 个（余下的留在最后一个字段里）。

@@ -7,7 +7,7 @@ import '../../../core/layout/shell_chrome.dart';
 import '../../update/view/update_dialogs.dart';
 import '../viewmodel/update_check_throttle.dart';
 import 'nav_destinations.dart';
-import 'widgets/glass_nav_bar.dart';
+import 'widgets/floating_nav_bar.dart';
 
 /// 外壳：悬浮玻璃底部导航（窄屏）/ NavigationRail（宽屏） + 自动检查更新。
 ///
@@ -82,7 +82,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
     final AppLocalizations l10n = AppLocalizations.of(context);
     final StatefulNavigationShell shell = widget.navigationShell;
     final bool wide = MediaQuery.sizeOf(context).width >= HomeShell.railBreakpoint;
-    final double inset = wide ? 0 : glassNavBarInset(context);
+    final double inset = wide ? 0 : floatingNavBarInset(context);
 
     final Widget body = ShellChrome(
       bottomInset: inset,
@@ -120,7 +120,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
       // ShellChrome.bottomInset 给可滚动内容留出避让空间。
       extendBody: true,
       body: body,
-      bottomNavigationBar: GlassBottomNavBar(
+      bottomNavigationBar: FloatingBottomNavBar(
         selectedIndex: shell.currentIndex,
         onSelected: _select,
       ),

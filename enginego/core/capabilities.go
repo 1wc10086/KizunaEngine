@@ -1,7 +1,86 @@
 package core
 
+import "unsafe"
+
+// RasterFrameComposer supports one scheduled VM tick and a retained raster
+// sample. An unchanged sample leaves dst untouched and keeps the host bitmap.
+type RasterFrameComposer interface {
+	ComposeFrame(dst unsafe.Pointer, n int) (dirty bool, err error)
+}
+
 type OpenerExtras interface {
 	OpenExtras(dir string, extraDirs []string, cacheDir string) (Info, error)
+}
+
+// DirectoryEngineFactory chooses a runtime when one registered brand ships
+// distinct VM formats. The public brand ID remains stable for library entries.
+type DirectoryEngineFactory interface {
+	NewForDirectory(dir string) Engine
+}
+
+// YurisLaunchOptions carries optional host preferences, not in-game save data.
+// Zero values keep the game's automatic codec/font selection and engine FPS.
+type YurisLaunchOptions struct {
+	Patch             string
+	DefaultFontFamily string
+	InitialFPS        uint32
+}
+
+type YurisLaunchOpener interface {
+	OpenWithYurisOptions(dir string, extraDirs []string, cacheDir string, options YurisLaunchOptions) (Info, error)
+}
+
+type PlaybackInputKind uint32
+
+// PointerCancelPress clears a captured Siglus press without delivering a
+// decide edge to the script. The Android view sends it on pointer cancellation.
+const PointerCancelPress uint32 = 7
+
+const (
+	PlaybackNoInput PlaybackInputKind = iota
+	PlaybackPointer
+	PlaybackKey
+	PlaybackWheel
+	PlaybackAdvance
+	PlaybackReleaseAll
+)
+
+// PlaybackInput carries at most one discrete action. Cursor motion may be
+// coalesced; buttons must be sampled in order, not collapsed into a final state.
+type PlaybackInput struct {
+	Kind      PlaybackInputKind
+	PointerOp uint32
+	HasCursor bool
+	X, Y      int32
+	Key       uint32
+	Wheel     int32
+	// PausedMS is the elapsed foreground pause reported on ReleaseAll only.
+	PausedMS uint32
+	// GPUDrawList reports that the host requested a GPU command list.
+	GPUDrawList bool
+}
+
+// PlaybackFrameDriver is optional. A false acceptance asks the host to keep
+// the same action for the next display tick, e.g. while sampling a release.
+type PlaybackFrameDriver interface {
+	RunPlaybackFrame(input PlaybackInput, auto, skip bool) (step Step, accepted bool, err error)
+}
+
+// PlaybackPointerOwner reports when the engine's menu owns pointer delivery.
+type PlaybackPointerOwner interface {
+	PlaybackMenuOwnsPointer() bool
+}
+
+// PlaybackTextPresenter distinguishes an accepted fast-reveal request from the
+// frame that actually paints its ending. It never changes script input state.
+type PlaybackTextPresenter interface {
+	PlaybackTextPresentationPending() bool
+}
+
+// PlaybackCursorPresenter lets an engine hide the platform cursor when it
+// draws its own or when a game script has disabled it.
+type PlaybackCursorPresenter interface {
+	PlaybackNativeCursorHidden() bool
 }
 
 type NamePrompter interface {
@@ -127,6 +206,44 @@ type MovieFinisher interface {
 	FinishMovie() (Step, error)
 }
 
+// MovieGainExposer 由能给出影片音轨增益的引擎实现（可选能力）。
+//
+// 宿主播放器（fvp/fvp 的 VideoPlayerController）的 setVolume 接受 0..1，
+// 而原引擎的 `MOVIE[VOLUME]` 是 0..256 原值。不做换算就等于把 128 当成
+// 128 倍音量。没有实现此接口的品牌（老品牌用固定增益）继续按 1.0 处理，
+// 因此这是一个纯增量的可选接口，不改变既有行为。
+type MovieGainExposer interface {
+	// MovieAudioGain 返回当前影片音轨增益（0..1）；无影片时返回 1.0。
+	MovieAudioGain() float64
+}
+
+// PlaybackMovie carries controls for a movie whose script keeps ticking.
+// Serial identifies each playback, including a restart of the same file.
+type PlaybackMovie struct {
+	Path    string
+	Serial  uint32
+	StartMS uint32
+	Gain    float64
+	Paused  bool
+	Loop    bool
+	// X/Y/W/H 是影片在引擎坐标系中的矩形（Siglus 全局 MOV.PLAY 的
+	// x,y,w,h）。W/H<=0 表示旧行为：全屏居中。对象电影矩形已由舞台
+	// 仿射表达，不填这里。
+	X, Y, W, H int32
+	// KeySkip 为真才允许玩家点击跳过（PLAY_WAIT 不可跳、PLAY_WAIT_KEY
+	// 可跳）。宿主据此决定是否显示跳过按钮。
+	KeySkip bool
+	// PicH/CodedH 是 OMV 的显示高/编码高（编码含底部 alpha 行）。
+	// CodedH>PicH 时宿主应裁掉底部 alpha 条带，只显示 PicH 行。
+	PicH, CodedH int32
+}
+
+type PlaybackMovieReporter interface {
+	PlaybackMovie() PlaybackMovie
+	UpdatePlaybackMovie(serial, positionMS, loops uint32)
+	FinishPlaybackMovie(serial uint32) (Step, error)
+}
+
 type TitleMenuExposer interface {
 	// TitleMenu 返回当前主界面菜单项；空切片表示当前不在主界面。
 	TitleMenu() []TitleMenuItem
@@ -144,6 +261,11 @@ type WheelReceiver interface {
 
 type Closer interface {
 	Close() error
+}
+
+// Checkpointer persists engine settings without advancing or closing a game.
+type Checkpointer interface {
+	Checkpoint() error
 }
 
 // StepReporter 暴露引擎"当前步"而不推进脚本。OpFrame 用它和 text/state/audio 一起在
@@ -164,4 +286,28 @@ type TextRunReporter interface {
 type TextRunSink interface {
 	ResetTextRuns()
 	AppendTextRun(run TextRun)
+}
+
+// PlaybackSurfaceMovieReporter exposes concurrent decoder requests for
+// engines that use video as a source texture in their own compositing.
+type PlaybackSurfaceMovieReporter interface {
+	PlaybackSurfaceMovies() []PlaybackMovie
+	SubmitMoviePixels(serial, position, loops uint32, width, height int, rgba []byte) bool
+}
+
+// AudioPosition reports the position of a specific decoder instance at save time.
+type AudioPosition struct {
+	Channel, Serial, PositionMS uint32
+}
+
+type SlotMediaSaver interface {
+	SaveWithMedia(slot uint32, title string, audio []AudioPosition, movies []PlaybackMoviePosition) error
+}
+
+type PlaybackMoviePosition struct {
+	Serial, PositionMS, Loops uint32
+}
+
+type SerialAudioNotifier interface {
+	NotifyAudioInstanceCompleted(file string, voice bool, channel, serial uint32)
 }

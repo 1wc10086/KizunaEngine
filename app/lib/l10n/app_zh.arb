@@ -13,6 +13,7 @@
   "commonError": "出错了",
   "libraryScan": "扫描",
   "libraryNoGames": "没有找到游戏",
+  "libraryKrkrUnavailable": "这个版本未包含 KiriKiri 运行时。",
   "libraryCover": "封面",
   "playerBacklog": "回想",
   "playerChoices": "选项",
@@ -21,120 +22,14 @@
   "playerMenu": "菜单",
   "playerSkip": "快进",
   "playerExit": "退出",
+  "playerNativeEngineUnavailable": "无法加载游戏引擎内核",
   "playerFinished": "播放结束",
   "settingsTitle": "设置",
   "settingsGameRoot": "游戏目录",
   "settingsGameRootHint": "留空则使用默认目录",
   "settingsAutoUpdateCheck": "自动检测更新",
   "toolsTitle": "工具",
-  "toolsProcess": "处理",
-  "toolsInput": "输入",
-  "toolsInputHint": "输入文件或目录路径",
-  "toolsOutput": "输出",
-  "toolsSelectCandidate": "选择处理方式",
-  "toolsNoCandidates": "未识别到可用处理方式",
-  "toolsNeedInput": "请先填写输入路径并等待识别完成",
-  "toolsDone": "完成",
-  "toolsBytes": "字节",
-  "toolsElapsed": "耗时",
-  "toolsMillis": "毫秒",
-  "toolsArrow": "→",
   "translationTitle": "翻译",
-  "translationDashboard": "总览",
-  "translationConfig": "配置",
-  "translationPresets": "预设",
-  "translationStart": "开始",
-  "translationStop": "停止",
-  "translationNotStarted": "未开始",
-  "translationStarting": "准备中",
-  "translationNoFiles": "没有翻译文件，请先去配置页添加",
-  "translationNoPresets": "没有模型预设，请先去预设页添加",
-  "translationAddFileFirst": "请先添加翻译文件",
-  "translationAddPresetFirst": "请先添加模型预设",
-  "translationSelectFormatFirst": "请先为文件选择格式",
-  "translationStats": "输入 {prompt} · 输出 {completion} · 请求 {requests} · 失败 {failed} · {elapsed}ms · {speed} 条/秒",
-  "@translationStats": {
-    "description": "翻译会话统计：输入/输出 token 数、请求数、失败数、耗时与速度",
-    "placeholders": {
-      "prompt": {
-        "type": "int"
-      },
-      "completion": {
-        "type": "int"
-      },
-      "requests": {
-        "type": "int"
-      },
-      "failed": {
-        "type": "int"
-      },
-      "elapsed": {
-        "type": "int"
-      },
-      "speed": {
-        "type": "String"
-      }
-    }
-  },
-  "translationLogStarted": "开始翻译 {file}",
-  "@translationLogStarted": {
-    "description": "开始翻译某个文件；file 是文件名",
-    "placeholders": {
-      "file": {
-        "type": "String"
-      }
-    }
-  },
-  "translationLogCanceling": "正在取消",
-  "translationLogCanceled": "翻译已取消",
-  "translationLogFinished": "翻译完成",
-  "translationLogTranslated": "翻译完成：{count} 条",
-  "@translationLogTranslated": {
-    "description": "翻译完成；count 是本次翻译的条目数",
-    "placeholders": {
-      "count": {
-        "type": "String"
-      }
-    }
-  },
-  "translationLogFailed": "翻译失败",
-  "translationLogResidual": "残留 {detail} 条待重译",
-  "@translationLogResidual": {
-    "description": "仍有待重译条目；detail 形如 “12/3”",
-    "placeholders": {
-      "detail": {
-        "type": "String"
-      }
-    }
-  },
-  "translationFiles": "翻译文件",
-  "translationAddFile": "添加翻译文件",
-  "translationEditFile": "编辑翻译文件",
-  "translationRemoveFile": "删除翻译文件",
-  "translationFilePath": "剧本文件路径",
-  "translationOutputPath": "输出路径",
-  "translationFormat": "文件格式",
-  "translationParameters": "翻译参数",
-  "translationConcurrency": "并发数（1-32）",
-  "translationChunkSize": "分块大小（5-200）",
-  "translationRetryLimit": "日文复查轮数（0-5）",
-  "translationTargetLanguage": "目标语言",
-  "translationTemperature": "温度",
-  "translationGlossary": "术语表",
-  "translationContextLines": "上下文行数",
-  "translationSaved": "已保存",
-  "translationAddPreset": "添加模型预设",
-  "translationEditPreset": "编辑模型预设",
-  "translationDeletePreset": "删除模型预设",
-  "translationDeletePresetConfirm": "确定删除该预设吗？",
-  "translationPresetName": "预设名称",
-  "translationApiSpec": "接口类型",
-  "translationApiOpenAI": "OpenAI 兼容",
-  "translationApiGoogle": "Google",
-  "translationApiClaude": "Claude",
-  "translationBaseUrl": "接口地址",
-  "translationModel": "模型",
-  "translationApiKey": "密钥",
   "aboutTitle": "关于",
   "aboutVersion": "版本",
   "aboutCheckUpdate": "检测更新",
@@ -166,7 +61,6 @@
   "appearanceAmoled": "AMOLED 模式",
   "appearanceAmoledNote": "深色模式下使用纯黑背景",
   "appearanceFontScale": "文字大小",
-  "appearanceFontScaleNote": "调整全局文字大小",
   "palettePurple": "紫罗兰色",
   "paletteGreen": "绿色",
   "paletteTeal": "青色",
@@ -179,10 +73,22 @@
   "gameSettingsTitle": "游戏设置",
   "gameSettingsShowMessageFrame": "显示消息框",
   "gameSettingsRootTitle": "游戏目录",
+  "frameRateSettingsEntry": "帧率上限",
+  "frameRateSettingsTitle": "帧率上限",
+  "frameRateAuto": "自动",
+  "frameRateAutoNote": "不限流，按设备刷新率与引擎节拍运行",
+  "frameRate120": "120 Hz",
+  "frameRate120Note": "高刷设备更流畅，耗电更高",
+  "frameRate90": "90 Hz",
+  "frameRate90Note": "流畅与耗电的折中",
+  "frameRate60": "60 Hz",
+  "frameRate60Note": "标准刷新率",
+  "frameRate30": "30 Hz",
+  "frameRate30Note": "最省电，动画更顿",
   "languageSettingsTitle": "语言设置",
   "languageSystem": "系统默认",
   "languageZh": "简体中文",
-  "languageEn": "英文",
+  "languageEn": "English",
   "aboutFeedback": "反馈问题",
   "aboutSectionUpdate": "更新",
   "aboutIconSemantics": "应用图标",
@@ -190,19 +96,50 @@
   "aboutBrowserOpened": "已在浏览器中打开下载链接",
   "updateDownloadTitle": "正在下载更新",
   "updateInstallHint": "下载完成后将调用系统安装",
-  "toolsFileProcess": "处理文件",
-  "toolsFileProcessDesc": "识别并处理游戏文件",
   "toolsTranslationDesc": "翻译游戏文本",
   "playerLandscape": "横屏",
   "playerPortrait": "竖屏",
   "playerQuitTitle": "退出游戏",
   "playerQuitMessage": "要返回游戏列表吗？未保存的进度会丢失。",
   "playerMovieSkip": "跳过",
+  "playerMovieUnplayable": "无法播放该影片\n{path}\n{detail}",
+  "@playerMovieUnplayable": {
+    "description": "影片解码/打开失败；path 是影片路径，detail 是底层错误",
+    "placeholders": {
+      "path": {
+        "type": "String"
+      },
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
   "buexEditMessage": "编辑消息",
   "buexEditHint": "立绘上显示的文字",
   "librarySearch": "搜索游戏",
   "librarySearchHint": "搜索游戏名称或引擎",
   "libraryNoMatch": "没有匹配的游戏",
+  "libraryGameLaunchSettings": "启动配置",
+  "yurisLaunchTitle": "启动配置",
+  "yurisLaunchOnlyYuris": "仅对 YU-RIS 作品生效；其它品牌不显示此入口。",
+  "yurisLaunchEncoding": "文本编码",
+  "yurisEncodingAuto": "自动（按游戏产物识别）",
+  "yurisEncodingOriginal": "原版（CP932 / Shift-JIS）",
+  "yurisEncodingGbk": "GBK（简体中文汉化）",
+  "yurisEncodingBig5": "Big5（繁体中文汉化）",
+  "yurisEncodingCp949": "CP949（韩文）",
+  "yurisEncodingCp1252": "CP1252（西文）",
+  "yurisEncodingUtf8": "UTF-8",
+  "yurisEncodingTunnel": "隧道表（sjis_ext.bin）",
+  "yurisLaunchFontFamily": "默认字体（family 名）",
+  "yurisLaunchFontFamilyHint": "例如 NotoSansSC，留空则用游戏自带字体",
+  "yurisLaunchFontFamilyHelp": "只填字体族名，不填文件路径。",
+  "yurisLaunchFontInvalid": "这里需要字体族名，不能是文件路径",
+  "yurisLaunchInitialFps": "初始引擎帧率",
+  "yurisLaunchFpsDefault": "默认（不指定）",
+  "yurisLaunchInitialFpsNote": "只作为启动时的引擎帧率上限；游戏脚本可以随时更改。设备与宿主的实际帧率也可能低于此值。",
+  "yurisLaunchApplyNote": "配置按游戏目录保存，下次进入该作品时生效（需要重新开始游戏）。",
+  "yurisLaunchReset": "恢复默认",
   "settingsPickFolder": "选择文件夹",
   "settingsUseDefaultFolder": "使用默认目录",
   "settingsFolderPrepare": "正在准备所选目录…",
@@ -258,13 +195,227 @@
       }
     }
   },
-  "toolsDoneElapsed": "完成，耗时 {elapsed} 毫秒",
-  "@toolsDoneElapsed": {
-    "description": "处理完成的耗时提示",
+  "translationTabConsole": "控制台",
+  "translationTabConfig": "配置",
+  "translationTabPresets": "预设",
+  "translationProgress": "进度",
+  "translationCurrentFile": "当前文件",
+  "translationCurrentPreset": "当前预设",
+  "translationConsoleIdle": "未开始翻译",
+  "translationConsoleRunning": "翻译中…",
+  "translationToggleStart": "开始翻译",
+  "translationToggleStop": "停止翻译",
+  "translationStopConfirm": "要停止当前的翻译任务吗？",
+  "translationNoConfigFile": "还没有剧本文件",
+  "translationNoConfigPreset": "还没有模型预设",
+  "translationSpeed": "速度",
+  "translationSpeedNormal": "正常",
+  "translationSpeedFast": "快速",
+  "translationSpeedTurbo": "极速",
+  "translationProgressOf": "{current}/{total} 条",
+  "@translationProgressOf": {
     "placeholders": {
-      "elapsed": {
+      "current": {
+        "type": "int"
+      },
+      "total": {
         "type": "int"
       }
     }
-  }
+  },
+  "translationTokenUsage": "Token 用量",
+  "translationPromptTokens": "输入",
+  "translationCompletionTokens": "输出",
+  "translationRequests": "请求",
+  "translationFailedRequests": "失败",
+  "translationElapsed": "耗时",
+  "translationThroughput": "速度",
+  "translationPresetCardApi": "接口",
+  "translationPresetCardModel": "模型",
+  "translationDeletePresetTitle": "删除预设",
+  "translationDeletePresetBody": "删除后不可恢复，确定要删除这个预设吗？",
+  "translationDeleteScriptTitle": "删除剧本文件",
+  "translationDeleteScriptBody": "确定要从列表中移除这个剧本文件吗？",
+  "translationApiOpenAIChat": "OpenAI Chat Completions",
+  "translationApiOpenAIResponses": "OpenAI Responses",
+  "translationApiAnthropic": "Anthropic Messages",
+  "translationApiGemini": "Google Gemini",
+  "translationPresetApiHint": "选择接口类型",
+  "translationPresetNameHint": "例如：我的 GPT-4o",
+  "translationBaseUrlHint": "例如：https://api.openai.com/v1",
+  "translationModelHint": "例如：gpt-4o-mini",
+  "translationApiKeyHint": "sk-…",
+  "translationScriptCardFile": "文件",
+  "translationScriptCardFormat": "格式",
+  "translationEditScript": "编辑剧本文件",
+  "translationAddScript": "添加剧本文件",
+  "translationSelectFormat": "选择格式",
+  "translationFormatLoading": "正在探测格式…",
+  "translationUnsupportedFormat": "无法识别这个剧本格式，请确认文件或检查配套文件是否齐全。",
+  "translationSameOutput": "请选择与源文件不同的输出路径。",
+  "translationProviderAuthFailed": "模型服务拒绝认证。请检查 API Key 和模型权限。",
+  "translationEndpointNotFound": "找不到模型接口。请检查 Base URL 和模型名。",
+  "translationInvalidPreset": "模型预设不完整。请检查接口类型、Base URL 和模型名。",
+  "translationNoOutput": "模型没有返回可用译文，未写入输出文件。",
+  "translationNoTranslatable": "未找到需要翻译的条目，已写出文件。",
+  "translationLogEngineError": "脚本异常：{message}",
+  "@translationLogEngineError": {
+    "placeholders": {
+      "message": {
+        "type": "String"
+      }
+    }
+  },
+  "translationRunning": "进行中",
+  "translationFinishedOk": "已完成",
+  "translationFinishedFailed": "已失败",
+  "translationCanceledState": "已取消",
+  "translationOpenDocFailed": "打开文档失败：{message}",
+  "@translationOpenDocFailed": {
+    "placeholders": {
+      "message": {
+        "type": "String"
+      }
+    }
+  },
+  "translationWriteFailed": "写回失败：{message}",
+  "@translationWriteFailed": {
+    "placeholders": {
+      "message": {
+        "type": "String"
+      }
+    }
+  },
+  "translationAddPreset": "添加预设",
+  "translationEditPreset": "编辑预设",
+  "translationDeletePreset": "删除预设",
+  "translationPresetName": "预设名称",
+  "translationApiSpec": "接口类型",
+  "translationBaseUrl": "Base URL",
+  "translationModel": "模型",
+  "translationApiKey": "API Key",
+  "translationFilePath": "剧本文件路径",
+  "translationOutputPath": "输出路径",
+  "translationFormat": "格式",
+  "translationRemoveFile": "移除文件",
+  "translationSelectFormatFirst": "请先为文件选择格式",
+  "translationAddFileFirst": "请先添加剧本文件",
+  "translationAddPresetFirst": "请先添加模型预设",
+  "translationNotStarted": "未开始",
+  "translationStarting": "准备中",
+  "translationLogStarted": "开始翻译 {file}",
+  "@translationLogStarted": {
+    "description": "开始翻译某个文件；file 是文件名",
+    "placeholders": {
+      "file": {
+        "type": "String"
+      }
+    }
+  },
+  "translationLogCanceling": "正在取消",
+  "translationLogCanceled": "翻译已取消",
+  "translationLogFinished": "翻译完成",
+  "translationLogTranslated": "已译 {count} 条",
+  "@translationLogTranslated": {
+    "description": "已翻译的条目数",
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "translationLogFailed": "翻译失败",
+  "translationLogResidual": "{detail} 条待重试",
+  "@translationLogResidual": {
+    "description": "残留待重试的条目数",
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "siglusConfigDisplay": "画面",
+  "siglusConfigVolume": "音量",
+  "siglusConfigMessage": "消息",
+  "siglusConfigAutoMode": "自动播放",
+  "siglusConfigFont": "字体",
+  "siglusConfigOther": "其他",
+  "siglusConfigFullscreen": "全屏",
+  "siglusConfigScale": "缩放比例",
+  "siglusConfigPlayback": "播放",
+  "siglusConfigMessageSpeed": "消息速度",
+  "siglusConfigInstant": "立即显示",
+  "siglusConfigCharacterWait": "每字等待（毫秒）",
+  "siglusConfigMinimumWait": "最短等待（毫秒）",
+  "siglusConfigBold": "粗体",
+  "siglusConfigDecoration": "文字修饰",
+  "siglusConfigFade": "淡出",
+  "siglusConfigVoiceMode": "语音模式",
+  "siglusConfigNormal": "普通播放",
+  "siglusConfigAuto": "自动播放",
+  "siglusConfigReplay": "回想重播",
+  "siglusConfigRate": "速度",
+  "siglusConfigVoice": "语音",
+  "siglusConfigPrevious": "上一页",
+  "siglusConfigNext": "下一页",
+  "siglusConfigMovieVolume": "影片音量",
+  "siglusConfigWheelAdvancesMessage": "滚轮推进消息",
+  "siglusConfigSkipUnread": "跳过未读消息",
+  "siglusConfigAutoHideCursor": "自动隐藏指针",
+  "siglusConfigDisableTransitions": "关闭转场",
+  "siglusConfigDisableWindowAnimation": "关闭消息窗动画",
+  "siglusConfigSaveLoadConfirmation": "存读档确认",
+  "siglusConfigFilter": "滤镜",
+  "siglusConfigBgmFade": "背景音乐淡出",
+  "siglusConfigJitan": "语音加速",
+  "siglusConfigCharacterVoice": "角色语音",
+  "siglusConfigMovie": "影片",
+  "siglusConfigOn": "开",
+  "siglusConfigOff": "关",
+  "siglusConfigAll": "全部",
+  "siglusConfigHideMessage": "隐藏消息",
+  "siglusConfigShowMessage": "显示消息",
+  "siglusConfigReturnToTitle": "返回标题",
+  "siglusConfigQuit": "退出",
+  "siglusSettingsTitle": "设置",
+  "aboutProject": "项目",
+  "addDirectory": "添加目录",
+  "directoryDescription": "管理扫描游戏的目录",
+  "deleteDirectory": "删除目录",
+  "deleteDirectoryConfirm": "确定删除此游戏目录？",
+  "cdTitle": "CD文件",
+  "cdDescription": "解包CD文件",
+  "cdAuto": "自动识别",
+  "cdInput": "输入路径",
+  "cdOutput": "输出路径",
+  "cdRun": "运行",
+  "cdProcessing": "处理中",
+  "cdFormat": "CD文件格式",
+  "shortcutTitle": "创建快捷方式",
+  "shortcutSelectGame": "选择要固定的游戏",
+  "shortcutSelectGameDesc": "该游戏将作为快捷方式添加到主屏幕上",
+  "shortcutNameLabel": "快捷方式名称",
+  "shortcutPickIcon": "选择图标",
+  "shortcutAdd": "添加",
+  "shortcutCreated": "快捷方式已创建",
+  "shortcutCreateFailed": "无法创建快捷方式，当前桌面可能不支持",
+  "shortcutIconUnsupported": "不支持的图片格式，请选择图片文件",
+  "usageTitle": "使用统计",
+  "usageAppOpens": "应用程序打开",
+  "usageGameOpens": "游戏打开",
+  "usageActivityStreak": "持续活动",
+  "usageStreakDays": "{days} 天",
+  "@usageStreakDays": {
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "usageLastGame": "最后打开的游戏",
+  "usageNotSpecified": "未指定",
+  "usageToday": "今天",
+  "usageYesterday": "昨天",
+  "usageInfoText": "您的使用情况统计信息仅存储在您的设备本地。KizunaEngine 仅使用它们来显示您的个人活动。",
+  "usageNoRecentGames": "暂无最近游玩的游戏"
 }

@@ -83,7 +83,7 @@ func toolbarAction(key string) MessageAction {
 // 层序与原版一致：底图（反相混合）→ 边框 → 名字 → 正文 → 催促图标 → 工具条。
 // 工具条在消息框之上，因为按钮图里已经画好了文字；正文只到工具条上沿为止。
 func (s *Session) composeMessageWindow() {
-	if s.stage == nil || s.system == nil || !s.messageVisible {
+	if s.stage == nil || s.ui == nil || !s.messageVisible {
 		return
 	}
 	// 模态界面开着时不画对话框：原版的设置/存读档/鉴赏/回想都是整屏界面，
@@ -97,30 +97,61 @@ func (s *Session) composeMessageWindow() {
 	}
 	layout := s.ui.Message
 	originX, originY := layout.X, layout.Y
-	baseName := messageBaseName(layout)
-	if baseName != "" {
-		if img := s.cache.Get(baseName); img != nil {
-			// 底图按"窗口区域"整块拉伸：素材是 1280x181，而 MW_DRAW_HEIGHT=257。
-			// 原版把这张 181 行高的白色渐变纵向拉满 257 行再按 alpha 压暗场景，
-			// 所以窗口从顶部近乎透明渐变到底部纯黑；按原尺寸贴只涂到 644，
-			// 玩家会在底部看到一条没盖住的场景（手册截图的对话框一直铺到屏幕底）。
-			width := layout.Width
-			if width <= 0 {
-				width = frameWidth
-			}
-			height := layout.Height
-			if height <= 0 {
-				height = img.Height
-			}
-			s.stage.ShadeImageScaledAlpha(img, originX, originY, width, height, s.windowAlphaScale())
+	// 「テキストウィンドウのベースを表示する」关掉时原版只留文字、不画
+	// 底图渐变（设置页那一项就是干这个的）。
+	baseName := ""
+	if s.windowBaseDraw {
+		baseName = messageBaseName(layout)
+	}
+	if s.system == nil {
+		// 旧世代没有 _system，但 MAIMIKO 的资源里有一张 sys_textwindow
+		// （原版对话框底图）。优先贴它；缺图时才退回半透明深色底。
+		if img := s.cache.Get("sys_textwindow"); img != nil {
+			s.stage.DrawImage(img, originX, originY)
+		} else {
+			s.stage.Canvas().Fill(originX, originY, layout.Width, layout.Height, 0, 0, 0, 180)
 		}
 	}
-	// 边框装饰（MW_FRAM_DRAW）：本作的 sys_window_frame 落在窗口区域底部
-	// (463+227)，正好被工具条盖住，原版也是"只画底图渐变"。所以这里不再
-	// 贴 frame 图，避免在工具条上方多出一条 631x22 的白框。
+	if baseName != "" {
+		if img := s.cache.Get(baseName); img != nil {
+			// 底图**不能**纵向拉伸到 MW_DRAW_HEIGHT(257)。
+			//
+			// sys_window_base 是 1280x181 的白色渐变 + alpha，GRD 头里的
+			// canvas 是 257 行、图像矩形是 0..181，所以 OffsetY = 257-181 = 76。
+			// 原版把图贴在 MW_DRAW_POS_Y + OffsetY = 463 + 76 = 539 处、按原始
+			// 181 行高画出，alpha 从 0 渐变到底部满值。
+			//
+			// 以前把它拉满 257 行并从 463 起画：渐变被压扁、暗部提前 76px，
+			// 结果是"信息框的黑阴影又重又高"——手册截图里 y≈540 才开始变暗、
+			// 600 以下才接近纯黑，与原版一致。
+			width := layout.Width
+			if width <= 0 {
+				width = s.frameW
+			}
+			y := originY + img.OffsetY
+			s.stage.ShadeImageScaledAlpha(img, originX, y, width, img.Height, s.windowAlphaScale())
+			// 边框装饰（MW_FRAM_DRAW）：sys_window_frame 的矩形是 canvas 里的
+			// 649..1280 x 8..30，按 OffsetY(=227) 落在窗口底部 690..712，
+			// 正是工具条下面那条深色带。原版先画它、再把按钮压上去，
+			// 不画会让工具条悬在透明背景上（"信息框少了一圈黑边"）。
+			if layout.FrameDraw {
+				if frame := s.cache.Get("sys_window_frame"); frame != nil {
+					s.stage.ShadeImageScaledAlpha(frame, originX+frame.OffsetX,
+						originY+frame.OffsetY, frame.Width, frame.Height, s.windowAlphaScale())
+				}
+			}
+		}
+	}
+	// 「既読文章の色を変更する」开关关掉时，已读句也保持未读色（原版这个
+	// 选项就是给"不想看黄字"的玩家准备的）。
 	textColor := layout.TextColor
-	if s.lastMessageWasRead {
+	if s.lastMessageWasRead && s.readColorOn {
 		textColor = layout.ReadColor
+	}
+	// 「卑語台詞時に色を変更する」：正文里出现淫语词时整句改用
+	// VULGAR_WORD_COLOR（原版按“这一句含词”着色，不逐词分段）。
+	if s.vulgarWord && s.containsVulgar(s.text) && layout.VulgarColor != 0 {
+		textColor = layout.VulgarColor
 	}
 	lineHeight := layout.TextNext
 	if lineHeight <= 0 {
@@ -136,10 +167,17 @@ func (s *Session) composeMessageWindow() {
 	// 正文：逐字显示。reveal < 0 表示整段。
 	body := s.visibleText()
 	if body != "" {
-		maxWidth := layout.Width - layout.TextX - 40
-		maxWidth = s.ui.ScreenW - layout.TextX - 40
-		s.drawUIRun(body, originX+layout.TextX, originY+layout.TextY,
-			layout.FontSize, textColor, maxWidth)
+		// 可用宽度按“窗口自身右边距”算，不能改成整屏宽度：MAIMIKO 的
+		// sys_textwindow 只有 708 宽，用 800-TextX-40 会让正文一直排到
+		// 窗口外（长句压到屏幕右缘）。新世代窗口更宽，取两者较小值。
+		maxWidth := layout.Width - layout.TextX - 20
+		if frameMax := s.ui.ScreenW - layout.TextX - 20; frameMax < maxWidth {
+			maxWidth = frameMax
+		}
+		// 正文按 [MESSAGEWINDOW] TEXT_LINE_MAX 限行（本作 2 行，68 字/行）；
+		// 其它界面的 drawUIRun 不继承这个限制，否则回想/设置说明会被砍。
+		s.drawUIRunLines(body, originX+layout.TextX, originY+layout.TextY,
+			layout.FontSize, textColor, maxWidth, layout.LineMax)
 		// 文字条目直接追加在标题画布/输入画布上时，也可能被下一次 Compose 的
 		// Clear 清掉；这里统一由 Compose 末尾 TakeRuns 收口，不在这里处理。
 	}
@@ -224,6 +262,22 @@ func (s *Session) windowAlphaScale() float64 {
 	return alpha
 }
 
+// containsVulgar 报告正文里是否出现 _vulgarword 里的词。
+//
+// 词表是“按词匹配”而不是正则：本作的词条含省略号版本
+// （オ……マ……ン……コ），直接按子串比较即可，避免为正则转义操心。
+func (s *Session) containsVulgar(text string) bool {
+	if text == "" || len(s.vulgarWords) == 0 {
+		return false
+	}
+	for _, word := range s.vulgarWords {
+		if word != "" && strings.Contains(text, word) {
+			return true
+		}
+	}
+	return false
+}
+
 // visibleText 返回"按逐字进度截断"的正文。
 //
 // 原版把一句话按正文速度一个字一个字地送进消息窗；整段一次贴出会让
@@ -278,7 +332,7 @@ func (s *Session) tickReveal(now time.Time) bool {
 		speed = 10
 	}
 	per := time.Duration(30-(speed-1)*3) * time.Millisecond
-	if s.skipUnread || s.autoActive {
+	if s.hostSkip || s.autoActive {
 		// AUTO 与 SKIP 走固定快节奏（原版 AUTO 也加速正文）。
 		per = 12 * time.Millisecond
 	}
@@ -360,7 +414,22 @@ func (s *Session) drawToolbar(originX, originY int) {
 	if s.hoveredToolbar >= 0 {
 		buttonImage = "sys_window_button02"
 	}
+	if len(s.ui.Toolbar.Buttons) > 0 && s.ui.Toolbar.Buttons[0].Image != "" {
+		buttonImage = s.ui.Toolbar.Buttons[0].Image
+	}
 	img := s.cache.Get(buttonImage)
+	legacyAtlas := false
+	if img == nil {
+		// 旧世代（MAIMIKO）的文件名没有下划线：sys_windowbutton。
+		// 这张 436x60 是 6 列 × 3 行状态（常态/悬停/按下），每格 72x20。
+		img = s.cache.Get("sys_windowbutton")
+		legacyAtlas = img != nil
+	}
+	// 默认布局已经把 Image 直接写成 sys_windowbutton，此时 img 能取到，
+	// 但仍然是旧世代的三行状态图集；只按“取不到”判断会让悬停高亮失效。
+	if strings.EqualFold(buttonImage, "sys_windowbutton") {
+		legacyAtlas = img != nil
+	}
 	if img == nil {
 		return
 	}
@@ -369,9 +438,18 @@ func (s *Session) drawToolbar(originX, originY int) {
 			continue
 		}
 		srcX, srcY := button.SrcX, button.SrcY
-		if index == s.hoveredToolbar {
-			// 高亮图与常态图尺寸一致，源矩形相同。
-			srcX, srcY = button.SrcX, button.SrcY
+		if legacyAtlas && img.Height >= 3*button.H {
+			// 旧世代图集的状态行：第 0 行常态、第 1 行悬停、第 2 行按下。
+			// AUTO/SKIP 是“开关”，打开后应保持按下态，否则点完看不出效果。
+			active := (strings.EqualFold(button.Key, "AUTO") && s.autoActive) ||
+				(strings.EqualFold(button.Key, "SKIP") && s.hostSkip)
+			pressed := index == s.toolbarPressed && time.Since(s.toolbarPressedAt) < 160*time.Millisecond
+			switch {
+			case pressed || active:
+				srcY += 2 * button.H
+			case index == s.hoveredToolbar:
+				srcY += button.H
+			}
 		}
 		w, h := button.W, button.H
 		if w <= 0 || h <= 0 {
@@ -382,7 +460,21 @@ func (s *Session) drawToolbar(originX, originY int) {
 }
 
 // drawUIRun 把一行文字排到舞台画布（引擎只排版，字形由宿主画）。
+//
+// edge/shadow 来自 _system 的 [SYSTEM] SYS_DEF_TEXT_DRAW_SHADOW：
+// 原版这个值是 2，含义就是“带 1px 描边 + 1px 阴影”。本作的对话框底图是
+// 深色渐变，白字没有描边/阴影时边缘会糊进背景——手册截图里每个字都有
+// 明显的黑描边，正是这个开关的效果。0 表示不描边。
+//
+// 对话框正文的两行用 TEXT_LINE_MAX 限制，**其它界面**（工具条标签、回想、
+// 设置页的值）不能共用这个限制：回想一行就要画一整句、设置页的说明文字
+// 有 3~4 行，套 2 行会被砍掉一半。所以这里只在调用方明确要求时限制行数。
 func (s *Session) drawUIRun(text string, x, y, size int, color uint32, maxWidth int) {
+	s.drawUIRunLines(text, x, y, size, color, maxWidth, 0)
+}
+
+// drawUIRunLines 是 drawUIRun 的“显式行数”版本：maxLines<=0 表示不限。
+func (s *Session) drawUIRunLines(text string, x, y, size int, color uint32, maxWidth, maxLines int) {
 	if text == "" || s.stage == nil {
 		return
 	}
@@ -391,17 +483,31 @@ func (s *Session) drawUIRun(text string, x, y, size int, color uint32, maxWidth 
 		return
 	}
 	lineHeight := size + 6
-	lines := 2
-	if s.ui != nil && s.ui.Message.LineMax > 0 {
-		lines = s.ui.Message.LineMax
+	edge, shadow := 0, 0
+	if s.ui != nil && s.ui.Message.TextDrawShade > 0 {
+		edge, shadow = 1, 1
 	}
-	// 原版正文没有描边/阴影以外的修饰；SYS_DEF_TEXT_DRAW_SHADOW=2 是"带阴影"，
-	// 这里按 1px 白阴影近似（原版阴影就是描边色）。
-	rendered := renderer.RenderOutline(text, size, 0, 0, lineHeight, maxWidth, lines, color, 0)
+	// 描边色取“与正文反相的黑/白”：原版白字配黑边、黑字配白边（手册里
+	// 姓名输入框的深色字就是白描边）。以前两个分支都写黑边，浅色底上的
+	// 深色字会被黑边糊成一团。
+	outline := uint32(0xFF000000)
+	if luminance(color) < 0x80*3 {
+		outline = 0xFFFFFFFF
+	}
+	rendered := renderer.RenderOutline(text, size, edge, shadow, lineHeight,
+		maxWidth, maxLines, color, outline)
 	if rendered == nil {
 		return
 	}
 	s.stage.Canvas().AppendRuns(rendered.RunsAt(x, y))
+}
+
+// luminance 估算颜色亮度（用 r+g+b，与阈值 0x80*3 比较即可）。
+func luminance(color uint32) int {
+	r := int((color >> 16) & 0xFF)
+	g := int((color >> 8) & 0xFF)
+	b := int(color & 0xFF)
+	return r + g + b
 }
 
 var uiRenderer = func() *textrender.Renderer {

@@ -2,6 +2,7 @@ package com.kizuna.engine
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -9,6 +10,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.view.WindowManager
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import io.flutter.embedding.android.FlutterActivity
@@ -24,6 +27,9 @@ class MainActivity : FlutterActivity() {
         private const val REQUEST_ALL_FILES = 4712
     }
 
+    private var fileAudio: FileAudioChannel? = null
+    private var krkrTexture: KrkrTextureChannel? = null
+    private var homeShortcut: HomeShortcutChannel? = null
     private var pendingFolderResult: MethodChannel.Result? = null
 
     // “所有文件访问权”在 Android 11+ 只能跳系统设置授予；这里保存等待回包的
@@ -31,11 +37,30 @@ class MainActivity : FlutterActivity() {
     private var pendingStorageResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
-        // 注意：不要用 System.loadLibrary 预热 libenginec。它的 JNI_OnLoad 是
-        // SDL 的（org/libsdl.app.* 类不在本应用里，FindClass 失败会留 pending
-        // 异常），VM 视为加载失败，启动即崩。JavaVM 预热改由崩溃报告定位后
-        // 在原生侧解决。
         super.configureFlutterEngine(engine)
+        fileAudio = FileAudioChannel(engine.dartExecutor.binaryMessenger)
+        krkrTexture = KrkrTextureChannel(engine)
+        homeShortcut = HomeShortcutChannel(this, engine.dartExecutor.binaryMessenger)
+        // 游玩期间屏幕常亮：窗口级 FLAG，不需要权限、也不走前台服务。
+        MethodChannel(engine.dartExecutor.binaryMessenger, "kizuna/wakelock")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "setKeepScreenOn") {
+                    val on = call.argument<Boolean>("on") == true
+                    runOnUiThread {
+                        if (on) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
+                    result.success(null)
+                } else {
+                    result.notImplemented()
+                }
+            }
+        // 从桌面快捷方式冷启动：启动 Intent 里带着游戏目录，
+        // 先存进通道，Dart 首帧后取走进播放页。
+        homeShortcut?.handleIntent(intent)
         MethodChannel(engine.dartExecutor.binaryMessenger, "kizuna/installer").setMethodCallHandler { call, result ->
             when (call.method) {
                 "installApk" -> {
@@ -50,6 +75,16 @@ class MainActivity : FlutterActivity() {
                 "hasAllFilesAccess" -> result.success(hasAllFilesAccess())
                 "requestAllFilesAccess" -> requestAllFilesAccess(result)
                 else -> result.notImplemented()
+            }
+        }
+        MethodChannel(engine.dartExecutor.binaryMessenger, "kizuna/game_files").setMethodCallHandler { call, result ->
+            val path = call.argument<String>("path")
+            if (path == null) {
+                result.error("BAD_ARGS", "Missing path", null)
+            } else if (call.method == "open" || call.method == "share") {
+                handOffGameFile(File(path), call.method == "share", call.argument<String>("text"), result)
+            } else {
+                result.notImplemented()
             }
         }
         MethodChannel(engine.dartExecutor.binaryMessenger, FOLDER_CHANNEL).setMethodCallHandler { call, result ->
@@ -67,6 +102,26 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    override fun cleanUpFlutterEngine(engine: FlutterEngine) {
+        fileAudio?.close()
+        fileAudio = null
+        krkrTexture?.close()
+        krkrTexture = null
+        homeShortcut?.close()
+        homeShortcut = null
+        super.cleanUpFlutterEngine(engine)
+    }
+
+    /**
+     * 桌面快捷方式热启动：应用已在运行（singleTop）时点图标不会新建
+     * Activity，目录经这里递给 Dart 直接切到播放页。
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        homeShortcut?.handleIntent(intent)
     }
 
     /**
@@ -133,6 +188,48 @@ class MainActivity : FlutterActivity() {
             pendingStorageResult = null
             result.success(true)
         }
+    }
+
+    private fun handOffGameFile(file: File, share: Boolean, text: String?, result: MethodChannel.Result) {
+        // Stage shared-storage files in the existing provider cache so that the
+        // receiving app only gets read access to the single requested file.
+        Thread {
+            try {
+                require(file.isFile)
+                val cache = File(cacheDir, "game-exports").apply { mkdirs() }
+                val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+                cache.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+                val extension = file.extension.lowercase()
+                val suffix = if (extension.isEmpty()) ".bin" else ".$extension"
+                val copy = File.createTempFile("game-", suffix, cache)
+                file.copyTo(copy, overwrite = true)
+                val uri = FileProvider.getUriForFile(this, "$packageName.fileProvider", copy)
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+                    ?: "application/octet-stream"
+                val intent = if (share) {
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = mime
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        if (!text.isNullOrEmpty()) putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                } else {
+                    Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                }.apply {
+                    clipData = ClipData.newRawUri(file.name, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runOnUiThread {
+                    try {
+                        startActivity(if (share) Intent.createChooser(intent, null) else intent)
+                        result.success(null)
+                    } catch (error: Exception) {
+                        result.error("FILE_UNAVAILABLE", error.message, null)
+                    }
+                }
+            } catch (error: Exception) {
+                runOnUiThread { result.error("FILE_UNAVAILABLE", error.message, null) }
+            }
+        }.start()
     }
 
     private fun installApk(file: File, result: MethodChannel.Result) {

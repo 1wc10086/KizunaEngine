@@ -2,6 +2,9 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
+import '../../domain/model/engine_models.dart' show TextRevealBand;
+import 'draw_list.dart';
+
 /// 引擎交给宿主绘制的一段文字（frame 通道内的不可变 DTO）。
 ///
 /// 字形不再栅格进帧位图：折行、基线、行距仍由引擎算好，Flutter 只按
@@ -25,13 +28,74 @@ class TextRun {
   /// 描边色，0xAARRGGBB；alpha 为 0 表示不描边。
   final int outline;
 
-  /// 阴影偏移（引擎像素，0 表示不画阴影）。
+  /// legacy scalar shadow offset for older engines.
   final int shadow;
 
-  /// 该行可用的最大宽度（引擎像素，0 表示不限制）。
+  /// Plain and gradient end colors, 0xAARRGGBB / 0xRRGGBB.
+  final int color2;
+  final bool hasColor2;
+  final int gradation;
+
+  /// Explicit style components added to the YU-RIS frame protocol.
+  final int strokeColor;
+  final int strokeWidth;
+  final int shadowX;
+  final int shadowY;
+  final int shadowColor;
+
+  /// Width of the row available to text (engine pixels, zero means unlimited).
   final int width;
 
+  /// Visible width of a revealing glyph without changing its layout.
+  final int clipWidth;
+  final List<TextRevealBand> revealBands;
+
+  final bool topAligned;
+  final bool pixelsPresent;
+  final bool disableAntialias;
   final bool bold;
+  final String fontFamily;
+
+  /// Image glyph asset name (YU-RIS uses CG assets directly as characters).
+  ///
+  /// When non-empty, the run is an image rather than text; render it at the supplied
+  /// image dimensions and apply [imageTint] at ([x], [y]).
+  final String image;
+  final int imageWidth;
+  final int imageHeight;
+
+  /// 0xRRGGBB 乘法着色；有效位由 [imageHasTint] 区分（0 是合法着色值）。
+  final int imageTint;
+  final bool imageHasTint;
+
+  /// Siglus text-object fields: clockwise rotation in degrees around the run
+  /// origin (x, y); opacity multiplier 0..1; vertical layout.
+  final double rotation;
+  final double alpha;
+  final bool vertical;
+
+  /// Composite sorter of the run's source node in the engine render tree.
+  /// Draw-list ops carry the same space, so the painter merges both streams
+  /// in the original stable order instead of always putting text on top.
+  final int order;
+  final int layer;
+
+  /// Sorter WIPE partitions on (the whole MWND/BTNSEL/OBJECT subtree shares
+  /// one) and the run's band: 0 = no wipe, 1 = under, 2 = target, 3 = over.
+  final int wipeOrder;
+  final int wipeLayer;
+  final int wipePartition;
+
+  /// True when the run comes from the pre-wipe scene snapshot: it belongs to
+  /// the old-scene pass so the transition crossfades old text against new.
+  final bool wipeOld;
+
+  /// DFS insertion ordinal (1-based, 0 = none) shared with draw-list ops.
+  /// When set, the painter orders by [seq] first and only uses
+  /// (order, layer) to break ties inside one object group. [seqBefore] means
+  /// the group drew no sprite, so the run goes before the op at [seq].
+  final int seq;
+  final bool seqBefore;
 
   const TextRun({
     required this.text,
@@ -41,9 +105,45 @@ class TextRun {
     required this.color,
     this.outline = 0,
     this.shadow = 0,
+    this.color2 = 0,
+    this.hasColor2 = false,
+    this.gradation = 0,
+    this.strokeColor = 0,
+    this.strokeWidth = 0,
+    this.shadowX = 0,
+    this.shadowY = 0,
+    this.shadowColor = 0,
     this.width = 0,
+    this.clipWidth = 0,
+    this.revealBands = const [],
+    this.topAligned = false,
+    this.pixelsPresent = false,
+    this.disableAntialias = false,
     this.bold = false,
+    this.fontFamily = '',
+    this.image = '',
+    this.imageWidth = 0,
+    this.imageHeight = 0,
+    this.imageTint = 0,
+    this.imageHasTint = false,
+    this.rotation = 0,
+    this.alpha = 1.0,
+    this.vertical = false,
+    this.order = 0,
+    this.layer = 0,
+    this.wipeOrder = 0,
+    this.wipeLayer = 0,
+    this.wipePartition = 0,
+    this.wipeOld = false,
+    this.seq = 0,
+    this.seqBefore = false,
   });
+
+  /// 这一段是否是外字图像（而不是字体字形）。
+  bool get isImage => image.isNotEmpty;
+
+  /// 这一帧是否带 WIPE 分区信息（1..3；0 是旧引擎的缺省）。
+  bool get hasWipePartition => wipePartition >= 1 && wipePartition <= 3;
 }
 
 /// 一帧合成结果。[generation] 是发布序号（单调递增），用来判定"这是不是新的一帧"。
@@ -57,11 +157,20 @@ class TextRun {
 /// [runs] 与这一帧配套的文字覆盖层，同样只读。
 class FrameData {
   final Uint8List bytes;
+  final int? textureId;
   final int width;
   final int height;
   final int generation;
   final int bitmap;
+  final bool bgra;
   final List<TextRun> runs;
+
+  /// GPU 合成清单（非空表示这一帧走清单路径，[bytes] 为空）。
+  ///
+  /// 两种模式互斥：
+  ///   - 清单模式：宿主按 [drawList] 逐层 drawImageRect，纹理来自缓存；
+  ///   - 位图模式：[bytes] 是引擎已经 CPU 合成好的整屏 BGRA。
+  final KzDrawList? drawList;
 
   const FrameData({
     required this.bytes,
@@ -69,8 +178,14 @@ class FrameData {
     required this.height,
     required this.generation,
     required this.bitmap,
+    this.textureId,
+    this.bgra = false,
     this.runs = const <TextRun>[],
+    this.drawList,
   });
+
+  /// 这一帧是否走 GPU 清单路径。
+  bool get isDrawList => drawList != null;
 }
 
 /// 合成 isolate → UI 的帧通道（播放页专用）。
@@ -83,6 +198,25 @@ class FrameBus {
   /// 最新一帧；null 表示还没合成过。
   final ValueNotifier<FrameData?> frame = ValueNotifier<FrameData?>(null);
 
+  /// 已真正画到屏幕上（不是只 publish）的最大 [FrameData.generation]。
+  ///
+  /// [FrameView] 在接收并提交该代次的位图/清单后的下一帧回调里上报；清单模式
+  /// 不再经过异步解码，位图模式必须等对应 bitmap 的解码被接受（回退路径也
+  /// 算）。播放通道把离散输入的放行挂在"目标代次已绘制"上：只看 publish 会让
+  /// 第二个点击插在第一个点击的画面之前。
+  final ValueNotifier<int> painted = ValueNotifier<int>(0);
+
+  int get paintedGeneration => painted.value;
+
+  /// UI 上报某一代次已绘制。只接受单向前进，重复/迟到的旧代次忽略。
+  void markPainted(int generation) {
+    // dispose 之后迟到的帧回调不能再写已销毁的 ValueNotifier（会断言崩）。
+    if (_disposed || generation <= painted.value) {
+      return;
+    }
+    painted.value = generation;
+  }
+
   // UI 解码超过这个时长还没结束就当作卡住：不再拦合成，画面优先。
   static const int _decodeStuckMs = 300;
 
@@ -90,6 +224,7 @@ class FrameBus {
   int _bitmap = 0;
   bool _decoding = false;
   int _decodeSince = 0;
+  bool _disposed = false;
 
   /// 发布一帧。[bytes] 从此只读，由调用方保证不再写。
   ///
@@ -98,11 +233,34 @@ class FrameBus {
   ///
   /// [bitmapChanged] 为 false 表示位图像素与上一帧完全相同（只是文字变了）：
   /// 复用上次的 bitmap 号，FrameView 就不会白解一遍 ui.Image。
+  /// Frames are scheduled by the platform texture producer. Notify the UI
+  /// only when the texture or its geometry changes.
+  void publishTexture(int id, int width, int height) {
+    if (_disposed) return;
+    final previous = frame.value;
+    if (previous?.textureId == id &&
+        previous?.width == width && previous?.height == height) {
+      return;
+    }
+    frame.value = FrameData(
+      bytes: Uint8List(0),
+      width: width,
+      height: height,
+      generation: ++_generation,
+      bitmap: _bitmap,
+      textureId: id,
+    );
+  }
+
   void publish(Uint8List bytes,
       {required int width,
       required int height,
       List<TextRun> runs = const <TextRun>[],
+      bool bgra = false,
       bool bitmapChanged = true}) {
+    if (_disposed) {
+      return;
+    }
     _generation++;
     if (bitmapChanged) {
       _bitmap++;
@@ -113,13 +271,35 @@ class FrameBus {
       height: height,
       generation: _generation,
       bitmap: _bitmap,
+      bgra: bgra,
       runs: runs,
+    );
+  }
+
+  /// 发布一帧 GPU 合成清单（不经过位图解码）。
+  ///
+  /// 与 [publish] 的区别：清单模式的"像素"活在宿主纹理缓存里，FrameBus
+  /// 只需通知"这份清单是新的"。generation 仍自增（FrameView 据此判断换帧），
+  /// bitmap 不自增（没有位图可解码，避免下游误判要重建 ui.Image）。
+  void publishDrawList(KzDrawList list, List<TextRun> runs) {
+    if (_disposed) {
+      return;
+    }
+    _generation++;
+    frame.value = FrameData(
+      bytes: Uint8List(0),
+      width: list.width,
+      height: list.height,
+      generation: _generation,
+      bitmap: _bitmap,
+      runs: runs,
+      drawList: list,
     );
   }
 
   /// UI isolate 解码忙闲上报（FrameView 驱动）。
   void setDecoding(bool value) {
-    if (value == _decoding) {
+    if (_disposed || value == _decoding) {
       return;
     }
     _decoding = value;
@@ -141,6 +321,8 @@ class FrameBus {
   }
 
   void dispose() {
+    _disposed = true;
     frame.dispose();
+    painted.dispose();
   }
 }

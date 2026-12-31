@@ -8,10 +8,10 @@ import 'package:path/path.dart' as p;
 typedef _SetCrashLogDirC = Void Function(Pointer<Utf8>);
 typedef _SetCrashLogDirDart = void Function(Pointer<Utf8>);
 
-/// 把 enginec 的原生崩溃日志接到私有目录（与 [logCrash] 同一个 crashes/）。
+/// 把 enginekr 的原生崩溃日志接到私有目录（与 [logCrash] 同一个 crashes/）。
 ///
 /// 引擎被信号（SIGSEGV 等）打死时 Dart 的错误钩子根本没机会跑，报告只能由
-/// C++ 侧的 signal 处理器写盘（enginec/ffi/crashlog.cpp）；这里负责把目录
+/// C++ 侧的 signal 处理器写盘（other/enginekr/ffi/crashlog.cpp）；这里负责把目录
 /// 告诉它。查不到符号（Go 引擎/旧库）时静默跳过：诊断能力不能反过来弄崩应用。
 void installNativeCrashLog(DynamicLibrary library, String directory) {
   if (directory.isEmpty) {

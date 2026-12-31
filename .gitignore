@@ -11,10 +11,6 @@ artifacts/
 .idea/
 .vscode/
 .DS_Store
-kernel/libkernel.so
-kernel/libkernel.h
-kernel/libkernel-android-arm64.so
-kernel/libkernel-android-arm64.h
 enginego/libenginego.so
 enginego/libenginego.h
 enginego/libenginego-android-*.so
@@ -22,7 +18,12 @@ enginego/libenginego-android-*.h
 enginego/libenginego-linux-*.so
 enginego/libenginego.dylib
 enginego/enginego.dll
-enginec/build/
+# 标准 Lua 运行时（tools/build-lua.sh 产出）只在 CI 生成，不入库。
+libkizunalua.so
+libkizunalua.dylib
+kizunalua.dll
+native/lua/
+other/enginekr/build/
 app/build/
 app/.dart_tool/
 # Go 原生库由各平台工作流在构建前生成，不入库。

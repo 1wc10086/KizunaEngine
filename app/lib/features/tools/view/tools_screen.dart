@@ -5,6 +5,11 @@ import 'package:kizuna_engine/l10n/app_localizations.dart';
 
 import 'tool_card.dart';
 
+/// 工具页：只保留翻译入口。
+///
+/// 需求：去掉工具界面的"处理文件"卡片，只保留翻译。文件处理（解包/转码）
+/// 的 UI 曾经在这里；现在它属于内核的底层能力，由翻译流水线内部调用，
+/// 不再作为独立工具暴露。
 class ToolsScreen extends StatelessWidget {
   const ToolsScreen({super.key});
 
@@ -24,17 +29,17 @@ class ToolsScreen extends StatelessWidget {
         ),
         children: <Widget>[
           ToolCard(
+            icon: Icons.album_outlined,
+            title: l10n.cdTitle,
+            description: l10n.cdDescription,
+            onTap: () => context.push("/cd-unpack"),
+          ),
+          const SizedBox(height: 12),
+          ToolCard(
             icon: Icons.translate,
             title: l10n.translationTitle,
             description: l10n.toolsTranslationDesc,
             onTap: () => context.push('/translation'),
-          ),
-          const SizedBox(height: 8),
-          ToolCard(
-            icon: Icons.folder_zip_outlined,
-            title: l10n.toolsFileProcess,
-            description: l10n.toolsFileProcessDesc,
-            onTap: () => context.push('/file-process'),
           ),
         ],
       ),

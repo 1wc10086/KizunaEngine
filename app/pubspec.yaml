@@ -4,7 +4,7 @@ publish_to: none
 # 全仓唯一的版本来源：`tools/version.py` 与 CI 都从这里取值。
 # 改版本只改这一行，然后运行 `python3 tools/version.py stamp`
 # 同步 Windows/Linux/macOS runner 的元数据。
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: ">=3.13.5 <4.0.0"
@@ -32,12 +32,16 @@ dependencies:
   path_provider: ^2.1.5
   intl: ^0.20.3
   path: ^1.9.1
-  card_settings_ui: ^2.0.1
   # Material 3 Expressive 组件库。m3e_core 1.1 依赖独立的 material_ui；
   # material_ui 1.8 新增的 RoundedPolygon 与 m3e_core 自己的形状类型重名，
   # 编译器会报 “imported from both”。锁在 1.7 以下（1.3 起即可用）。
   material_ui: ">=1.3.0 <1.8.0"
-  m3e_core: ^1.1.4
+  m3e_core: ^1.1.6
+  # Lua 5.4 is packaged by the Android workflow. Dart hosts I/O; Lua owns
+  # script formats and the translation state machine.
+  # M3E 的扩展形状（Cookie4Sided 等）。它与 m3e_core 内部同名符号冲突，
+  # 只能显式 show 所需类型导入，绝不整包 import。
+  flutter_m3shapes_extended: ^2.0.0
   # 桌面/iOS 的目录选择器。Android 走我们自己实现的 SAF channel，
   # 其他平台由该插件调用系统原生选择器。
   file_picker: ^13.3.0
@@ -56,3 +60,9 @@ flutter:
   uses-material-design: true
   assets:
     - assets/images/
+    - assets/enginelua/
+    - assets/lua/
+    - assets/lua/codec/
+  # GPU 合成用 shader：过渡遮罩与引擎混合模式（逐像素复刻 CPU 公式）。
+  shaders:
+    - shaders/engine_transition.frag

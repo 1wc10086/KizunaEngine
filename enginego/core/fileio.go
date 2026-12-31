@@ -1,6 +1,10 @@
 package core
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
 
 func ReadFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
@@ -32,6 +36,34 @@ func FileExists(path string) bool {
 func DirExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()
+}
+
+// FindChildDirectory resolves a conventional directory name used by Windows
+// game layouts on both case-sensitive and case-insensitive filesystems. An
+// exact spelling takes precedence; two folded matches are not interchangeable.
+func FindChildDirectory(root, name string) string {
+	if root == "" || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return ""
+	}
+	exact := filepath.Join(root, name)
+	if DirExists(exact) {
+		return exact
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return ""
+	}
+	var match string
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.EqualFold(entry.Name(), name) {
+			continue
+		}
+		if match != "" {
+			return ""
+		}
+		match = filepath.Join(root, entry.Name())
+	}
+	return match
 }
 
 func PathExists(path string) bool {

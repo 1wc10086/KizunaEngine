@@ -28,7 +28,7 @@ func (s *Session) choiceOrigin() (int, int) {
 	if width <= 0 {
 		width = 928
 	}
-	return (frameWidth - width) / 2, s.ui.Select.PosY
+	return (s.frameW - width) / 2, s.ui.Select.PosY
 }
 
 // choiceRect 返回第 index 行的矩形。
@@ -51,12 +51,12 @@ func (s *Session) choiceWidth() int {
 
 // composeChoiceMenu 画选项菜单。
 //
-// sys_select 是 928x201 的整块图，里面叠了**三行**（每行 67px、行距 4px）：
-// 第 1 行常态、第 2 行悬停高亮、第 3 行按下。所以每一行都贴整块图里的
-// 同一行帧（frame*67），而不是按行号去找不同帧。
-//
-// 行高来自 [SELECT] 的 SELECT_HEIGHT（67）；SELECT_POSY=280 是第一行的 y。
-// 原版每行足够宽（928），文本按 SELECT_TEXT_TYPE 居中。
+// sys_select 是 928x201 的整块图，里面叠了**三行**（每行 67px）：
+// 第 0 行常态（深色底 + 白框）、第 1 行悬停（更亮的底）、第 2 行按下。
+// 原版**只用这三行当“按钮样式”**：每个选项都贴同一套样式的整行，
+// 行与行之间按 SELECT_NEXT_Y（4px）拉开。所以第 index 个选项贴的永远是
+// 「第 0 行（悬停时第 1 行）」的整行，而不是“第 index 行”——以前按行号
+// 取帧，第二个选项就贴到了第 1 行（悬停态），看起来像全被选中。
 func (s *Session) composeChoiceMenu() {
 	if s.step != core.StepAwaitChoice || len(s.choices) == 0 {
 		return
@@ -65,11 +65,15 @@ func (s *Session) composeChoiceMenu() {
 	row := s.choiceRowHeight()
 	size := 24
 	plusY := 0
+	textType := 0
+	plusX := 0
 	if s.ui != nil {
 		if s.ui.Select.FontSize > 0 {
 			size = s.ui.Select.FontSize
 		}
 		plusY = s.ui.Select.TextPlusY
+		plusX = s.ui.Select.TextPlusX
+		textType = s.ui.Select.TextType
 	}
 	for index, choice := range s.choices {
 		rect := s.choiceRect(index)
@@ -78,23 +82,26 @@ func (s *Session) composeChoiceMenu() {
 			frame = 1
 		}
 		if img != nil {
-			// 帧是"同一块图的第 N 行"：sys_select 的 201 行 = 3 × 67，
-			// 第 0 行常态、第 1 行悬停、第 2 行按下。
+			// 帧是“同一块图的第 N 行”：sys_select 的 201 行 = 3 × 67，
+			// 第 0 行常态、第 1 行悬停、第 2 行按下。原版每个选项都贴同一套
+			// 样式，而不是按选项行号取帧。
 			srcY := frame * row
 			if srcY+row > img.Height {
 				srcY = 0
 			}
-			// 帧的宽度是整块图的 928；行高按图里的 67 裁（配置的 SELECT_HEIGHT
-			// 与它一致，但以图为准更稳）。
 			s.stage.DrawRegion(img, 0, srcY, img.Width, row, rect.X, rect.Y)
 		}
-		// 文本：水平居中、垂直居中。
-		textWidth := len([]rune(choice.Name)) * size
-		x := rect.X + (rect.W-textWidth)/2
+		// 文本对齐：SELECT_TEXT_TYPE=1 是居中，0 是左对齐（+ SELECT_TEXT_PLUS_X）。
+		textW := runeAdvance(choice.Name, size)
+		x := rect.X + 8
+		if textType != 0 {
+			x = rect.X + (rect.W-textW)/2
+		}
 		if x < rect.X+8 {
 			x = rect.X + 8
 		}
-		s.drawUIRun(choice.Name, x, rect.Y+row/2-size/2+plusY, size, 0xffffffff, rect.W-16)
+		s.drawUIRun(choice.Name, x+plusX, rect.Y+(row-size)/2+plusY,
+			size, 0xffffffff, rect.W-16)
 	}
 }
 

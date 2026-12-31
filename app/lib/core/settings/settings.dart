@@ -7,9 +7,12 @@ import 'package:path/path.dart' as p;
 import 'settings_models.dart';
 import 'settings_store.dart';
 import 'translator_settings.dart';
+import 'usage_stats.dart';
+import 'yuris_launch_settings.dart';
 
 export 'settings_models.dart';
 export 'translator_settings.dart';
+export 'yuris_launch_settings.dart';
 
 /// 仓库注入点，由组合根（main.dart）用 `overrideWithValue` 提供。
 ///
@@ -79,6 +82,38 @@ class SettingsRepository {
   Future<void> saveTranslatorSettings(TranslatorSettings settings) async {
     final store = await _store('translator.json');
     await store.write(settings.toJson());
+  }
+
+  /// YU-RIS 单游戏启动配置。
+  ///
+  /// 单独一个文件而不是塞进 settings.json：这份表按游戏目录增长，和
+  /// "全局设置"的生命周期不同（删游戏/清库时它可以整份重置），也不会
+  /// 让每次改主题都重写一份可能很长的目录表。
+  Future<YurisLaunchStore> loadYurisLaunchStore() async {
+    final data = await (await _store('yuris_launch.json')).read();
+    if (data == null) {
+      return const YurisLaunchStore();
+    }
+    return YurisLaunchStore.fromJson(data);
+  }
+
+  Future<void> saveYurisLaunchStore(YurisLaunchStore store) async {
+    final file = await _store('yuris_launch.json');
+    await file.write(store.toJson());
+  }
+
+  /// 本地使用统计。与设置分开一个文件，理由见 UsageStats 的类注释。
+  Future<UsageStats> loadUsageStats() async {
+    final data = await (await _store('usage_stats.json')).read();
+    if (data == null) {
+      return const UsageStats();
+    }
+    return UsageStats.fromJson(data);
+  }
+
+  Future<void> saveUsageStats(UsageStats stats) async {
+    final store = await _store('usage_stats.json');
+    await store.write(stats.toJson());
   }
 
   Future<void> close() => Future<void>.value();

@@ -9,4 +9,4 @@
 /// 开发期显示，不代表真实构建版本。不用 package_info_plus 是为了少一个
 /// 原生插件，版本号在构建期就固定了。
 const String kAppVersion =
-    String.fromEnvironment('KIZUNA_VERSION', defaultValue: '1.0.0');
+    String.fromEnvironment('KIZUNA_VERSION', defaultValue: '1.0.1');

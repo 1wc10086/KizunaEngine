@@ -1,21 +1,33 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:kizuna_engine/l10n/app_localizations.dart';
 
 class NameDialog extends StatefulWidget {
   final String prompt;
   final Future<void> Function(String value) onSubmit;
+  final Future<void> Function()? onCancel;
 
   /// true 表示这是原版 GetYesNoMessage 的确认框：不显示输入框，
   /// 只给"是/否"两个按钮，回答由 onYesNo 以 1/0 提交。
   final bool yesNo;
   final Future<void> Function(bool yes)? onYesNo;
 
+  /// 引擎 DIALOG[INPUTLIMIT] 的字符上限；0 表示不限。没有这个限制时，
+  /// 宿主会让玩家输入超过原版字段长度的名字，存档写回时被截断。
+  final int maxLength;
+
+  /// 引擎输入框里已有的文本，作为初始内容。
+  final String initialText;
+
   const NameDialog({
     super.key,
     required this.prompt,
     required this.onSubmit,
+    this.onCancel,
     this.yesNo = false,
     this.onYesNo,
+    this.maxLength = 0,
+    this.initialText = '',
   });
 
   @override
@@ -23,7 +35,8 @@ class NameDialog extends StatefulWidget {
 }
 
 class _NameDialogState extends State<NameDialog> {
-  final TextEditingController _controller = TextEditingController();
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initialText);
   bool _busy = false;
 
   @override
@@ -32,7 +45,7 @@ class _NameDialogState extends State<NameDialog> {
     super.dispose();
   }
 
-  Future<void> _submit(String value) async {
+  Future<void> _submit(String value, {bool canceled = false}) async {
     if (_busy) {
       return;
     }
@@ -40,7 +53,11 @@ class _NameDialogState extends State<NameDialog> {
       _busy = true;
     });
     try {
-      await widget.onSubmit(value);
+      if (canceled && widget.onCancel != null) {
+        await widget.onCancel!();
+      } else {
+        await widget.onSubmit(value);
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -114,6 +131,12 @@ class _NameDialogState extends State<NameDialog> {
                       controller: _controller,
                       autofocus: true,
                       enabled: !_busy,
+                      inputFormatters: widget.maxLength > 0
+                          ? <TextInputFormatter>[
+                              LengthLimitingTextInputFormatter(
+                                  widget.maxLength),
+                            ]
+                          : null,
                       decoration: InputDecoration(
                         hintText: l10n.playerNameHint,
                       ),
@@ -129,7 +152,7 @@ class _NameDialogState extends State<NameDialog> {
                           onPressed: _busy
                               ? null
                               : () {
-                                  _submit('');
+                                  _submit('', canceled: true);
                                 },
                           child: Text(l10n.commonCancel),
                         ),

@@ -143,9 +143,11 @@ type SlotBoard struct {
 	ThumbW, ThumbH         int
 	PageMax, SlotMax       int
 	// PageX/PageY 是页签起点，PageW/PageH 是单页尺寸，PageStepX 是列步进。
-	PageX, PageY       int
-	PageW, PageH       int
-	PageStepX          int
+	PageX, PageY int
+	PageW, PageH int
+	PageStepX    int
+	// PagePerRow 是一行放几个页签（本作 10），只用于换行；PageMax 是总页数。
+	PagePerRow         int
 	PageSrcX, PageSrcY int
 	// 确认框/自动存档/删档/返回按钮：位置 + 图集里的源矩形。
 	ReturnX, ReturnY       int
@@ -224,6 +226,8 @@ type SystemPart struct {
 // 原版「CG GALLERY」画面的固定排版，页签由 cgmode座標 的 PREVIOUS/RETURN/NEXT
 // 三联按钮承担。
 type ViewScreen struct {
+	// PercentAlign：1 = 数字右对齐到 PercentX，0 = 从左往右铺。
+	PercentAlign       int
 	PercentX, PercentY int
 	// NumberW/NumberH 是 sys_number 图集里单个数字的显示尺寸（[VIEW] 的
 	// VIEW_NUMBER_SIZE=20,26）。号码从 PercentX 起逐位向右贴。
@@ -275,6 +279,10 @@ type CharaView struct {
 	ListX, ListY int
 	ListW, ListH int
 	ListStep     int
+	// CharacterRow 是 [CHARAVIEW] CharaStat 的整行矩形（x/y/宽/高），
+	// BGrow 是 BGStat 的整行矩形。两者都是原版脚本直接给的屏幕坐标。
+	CharacterRow Rect
+	BGRow        Rect
 	// BGX/BGY 是背景列表（[BG] 段）的位置；BGStep 是它的行步进。
 	BGX, BGY         int
 	BGW, BGH, BGStep int
@@ -310,6 +318,23 @@ type CharaEntry struct {
 	CostumeList []string
 	Expressions []string
 	ExprList    []string
+	// Poses/PoseList 来自 CharaPoseName/CharaPoseList；宏名必须带上姿态段，
+	// 例如 C01a_01_0_1_0_01（缺了 _0_1_0 会找不到任何 GRD）。
+	Poses    []string
+	PoseList []string
+	// Ups/UpList 来自 CharaUpName/CharaUpList（REVENGE 的“アップ”段）。
+	// 宏名里它排在姿态之后、表情之前：C01_00_0_0_0_01。
+	// 以前完全没读这一段，REVENGE/KAZOKUSAIMIN 的宏少了两节下划线，
+	// ResolveImage 永远找不到图，角色查看器只剩背景与列表。
+	Ups    []string
+	UpList []string
+	// 四行的真实纵向位置来自各自段的第 2 个字段（x=字段1、y=字段2），
+	// 不能假设固定 44px 步进：REVENGE 的表情行 y=128 在服装行 y=172 之上，
+	// 顺序和间距都是每部作品自己排的。
+	CostumeRow Rect
+	PoseRow    Rect
+	UpRow      Rect
+	ExprRow    Rect
 	// Page 是配置段名（CHARA01..06），诊断用。
 	Page string
 }

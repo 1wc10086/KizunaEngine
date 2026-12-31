@@ -16,6 +16,7 @@
 // Keeping the interface this small is what makes the fallback safe: the
 // orchestrator does not need to know which backend a voice came from.
 import 'dart:async';
+import 'dart:typed_data';
 
 /// One playback instance owned by a backend.
 ///
@@ -59,6 +60,7 @@ abstract interface class AudioBackend {
     required bool loop,
     required bool stream,
     required bool paused,
+    Duration startAt = Duration.zero,
   });
 
   /// Stops and releases the voice. Idempotent.
@@ -75,4 +77,56 @@ abstract interface class AudioBackend {
 
   /// Releases every cached source, for hot-restart/teardown.
   Future<void> disposeAll();
+}
+
+/// Optional stereo control. Pan ranges from -1 (left) to 1 (right).
+abstract interface class AudioPanBackend {
+  void setPan(AudioVoice voice, double pan);
+}
+
+/// Optional decoder playhead used only while taking a host save.
+abstract interface class AudioPositionBackend {
+  Duration? position(AudioVoice voice);
+}
+
+/// Optional seek support used to emulate a loop region (seek back to the
+/// loop start when the playhead passes the loop end). Only backends with a
+/// verified seek call implement this; others loop the whole file.
+abstract interface class AudioSeekBackend {
+  Duration? position(AudioVoice voice);
+  void seekTo(AudioVoice voice, Duration position);
+}
+
+/// Optional native playback controls. Called while the voice is paused, before
+/// the decoder can play the first sample at the default rate.
+///
+/// Returns whether the decoder installed the loop region. A decoder that
+/// cannot preserve a track's intro can leave the loop to the seek fallback.
+abstract interface class AudioTimelineBackend {
+  bool configureTimeline(
+    AudioVoice voice, {
+    required double rate,
+    required Duration startAt,
+    required Duration loopStart,
+    required Duration loopEnd,
+  });
+}
+
+/// Updates the loop mode of an existing playback without restarting the cue.
+abstract interface class AudioLoopBackend {
+  void setLooping(AudioVoice voice, bool loop, Duration start, Duration end);
+}
+
+// Engine-generated stereo PCM16, 44100 Hz. The source URL identifies one
+// playback generation so a delayed pull cannot consume a replacement stream.
+const enginePcmPrefix = 'kizuna-pcm://';
+typedef EnginePcmReader = Future<Uint8List> Function(String path, int bytes);
+
+abstract interface class EnginePcmBackend {
+  Future<AudioVoice?> startPcm(
+    String path, {
+    required double volume,
+    required bool paused,
+    required EnginePcmReader reader,
+  });
 }

@@ -16,19 +16,22 @@ String translationLogText(AppLocalizations l10n, TranslationLog log) {
       return l10n.translationLogCanceling;
     case 'canceled':
       return l10n.translationLogCanceled;
-    case 'finished':
+    case 'finishOk':
       return l10n.translationLogFinished;
+    case 'noTranslatable':
+      return l10n.translationNoTranslatable;
+    case 'engineError':
+      return l10n.translationLogEngineError(log.detail);
     case 'translated':
       return l10n.translationLogTranslated(log.detail);
     case 'failed':
       return log.detail.isEmpty
           ? l10n.translationLogFailed
-          : '${l10n.translationLogFailed}: ${log.detail}';
+          : '${l10n.translationLogFailed}: ${translationErrorText(l10n, log.detail)}';
     case 'residual':
       return l10n.translationLogResidual(log.detail);
     default:
-      // 'raw' 与未知码：内核已经给的是给人看的文字（模型返回的错误等），
-      // 原样显示，翻译反而会丢信息。
+      // Low-level provider and codec diagnostics are not UI labels.
       return log.detail;
   }
 }
@@ -42,8 +45,19 @@ String translationErrorText(AppLocalizations l10n, String code) {
       return l10n.translationAddPresetFirst;
     case TranslationErrorCode.noFormat:
       return l10n.translationSelectFormatFirst;
+    case TranslationErrorCode.unsupportedFormat:
+      return l10n.translationUnsupportedFormat;
+    case TranslationErrorCode.sameOutput:
+      return l10n.translationSameOutput;
+    case 'auth_failed':
+      return l10n.translationProviderAuthFailed;
+    case 'endpoint_not_found':
+      return l10n.translationEndpointNotFound;
+    case 'invalid_config':
+      return l10n.translationInvalidPreset;
+    case 'all_failed':
+      return l10n.translationNoOutput;
     default:
-      // 内核异常原文，原样呈现便于排查。
       return code;
   }
 }
@@ -56,6 +70,9 @@ String translationProgressText(AppLocalizations l10n, TranslationState state) {
   }
   if (state.progressText == 'starting') {
     return l10n.translationStarting;
+  }
+  if (state.progressText == 'finished') {
+    return l10n.translationFinishedOk;
   }
   return state.progressText;
 }

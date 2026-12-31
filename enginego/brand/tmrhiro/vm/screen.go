@@ -46,8 +46,15 @@ type ScreenItem struct {
 	Kind ScreenItemKind
 	X, Y int
 	W, H int
+	// SrcX/SrcY 是图集内的源矩形（0x43 立绘卡给的是"屏幕 x,y + 图集 x,y + 宽高"）。
+	// 0x23/0x64 的按钮没有图集，这两个字段保持 0。
+	SrcX, SrcY int
 	// Label 是按钮的跳转标签（Kind=1 时有效）。
 	Label string
+	// Text 是按钮上显示的文字（旧世代 H 场景回想的“胸を / 優しく …”）。
+	// Label 只用于跳转，不能拿来画在按钮上：那些标签是 moe_hc1101A 这类
+	// 资源名，直接显示会变成一串英文 ID。
+	Text string
 	// Names 是 CG 单元的宏名列表；场景单元是单个脚本名；BGM 行是曲目名。
 	Names []string
 	// Hover 在悬停时用 "-on" 图里的同一矩形画高亮；由 session 决定。
@@ -124,6 +131,7 @@ func (v *VM) ScreenSelect(label string) Step {
 	v.screen = nil
 	v.titleButtons = nil
 	v.mapMenu = false
+	v.waitMs = 0
 	if target := v.current.Label(label); target >= 0 {
 		v.pc = target
 		v.step = StepContinue
@@ -201,20 +209,27 @@ func (v *VM) addScreenButton(r *script.Record) {
 
 // addCharaButton 处理 0x43（立绘选择按钮）。
 //
-// 载荷（实测 0x43 的记录）：前 8 字节是**两个矩形**，随后是立绘宏名，
-// 最后是 `,,<跳转标签>`：
+// 载荷是一整行 u16 字段，随后是 `,,<跳转标签>`。实测
+// `20 20 f3 00 22 00 00 00 00 00 f0 00 55 02 00 00 55 02 … ,,maria_03_01`：
 //
-//	u16 pad(0x2020), u16 x, u16 y, u16 ?, u16 ?, u16 ?, u16 ?, u16 w, u16 h, ...
+//	u16 0 = 0x2020 占位（两个空格字符）
+//	u16 1 = 屏幕 x      (243)
+//	u16 2 = 屏幕 y      (34)
+//	u16 3 = 图集源 x    (0)
+//	u16 4 = 图集源 y    (0)
+//	u16 5 = 卡宽        (240)
+//	u16 6 = 卡高        (597)
+//	后续字段是同尺寸的第二/第三张卡偏移，本作不使用。
 //
-// 例如 `20 20 f3 00 22 00 00 00 00 00 f0 00 55 02 00 00 55 02 ... ,,maria_03_01`：
-// 卡片在 (243,34)、尺寸 240x597，三张卡步进 272（240+32）。以前把第 3、4 个
-// u16 当宽高（34,0）→ 热区高度为 0，卡片点不动、也画不出来。
+// 三张卡 x 为 243/513/783（步进 270 = 240 + 30）。**不能**把第 3、4 个 u16
+// 当宽高：那是图集源坐标，读成宽高会变成 0x0 的热区（卡片点不动），
+// 直接用第 5、6 个字段才是原版的卡片矩形。
 func (v *VM) addCharaButton(r *script.Record) {
 	if v.screen == nil {
 		v.beginScreen()
 	}
 	payload := r.Raw
-	if len(payload) < 16 {
+	if len(payload) < 14 {
 		return
 	}
 	text := script.DecodeText(payload)
@@ -225,14 +240,20 @@ func (v *VM) addCharaButton(r *script.Record) {
 	if label == "" {
 		return
 	}
-	v.screen.Buttons = append(v.screen.Buttons, ScreenItem{
+	item := ScreenItem{
 		Kind:  ScreenItemButton,
 		X:     int(binary.LittleEndian.Uint16(payload[2:4])),
 		Y:     int(binary.LittleEndian.Uint16(payload[4:6])),
-		W:     int(binary.LittleEndian.Uint16(payload[12:14])),
-		H:     int(binary.LittleEndian.Uint16(payload[14:16])),
+		SrcX:  int(binary.LittleEndian.Uint16(payload[6:8])),
+		SrcY:  int(binary.LittleEndian.Uint16(payload[8:10])),
+		W:     int(binary.LittleEndian.Uint16(payload[10:12])),
+		H:     int(binary.LittleEndian.Uint16(payload[12:14])),
 		Label: label,
-	})
+	}
+	if item.W <= 0 || item.H <= 0 {
+		return
+	}
+	v.screen.Buttons = append(v.screen.Buttons, item)
 	v.screenFilled = true
 }
 
@@ -287,8 +308,12 @@ func (v *VM) addScreenItem(r *script.Record) {
 		W:    x1 - x0,
 		H:    y1 - y0,
 	}
+	// kind 2 是“界面结束”占位，矩形本来就是全 0；不能因为 W/H<=0
+	// 在 switch 之前丢掉，否则某些页面的默认项（取消/返回）会丢。
 	if item.W <= 0 || item.H <= 0 {
-		return
+		if kind != ScreenItemEnd {
+			return
+		}
 	}
 	body := strings.TrimSpace(script.DecodeText(payload[10:]))
 	switch kind {
@@ -464,4 +489,133 @@ func (v *VM) ClearScreen() {
 	v.charaView = false
 	v.titleBase, v.titleBaseOn = "", ""
 	v.titleButtons = nil
+}
+
+// setMapBase 处理 op1/0xa2（地图底图/按钮图/遮罩）。
+//
+// 载荷是 `u16 0, u16 n, "base,button,mask"`。原版把 base 整屏贴图，
+// button 是节点图集，mask 是可点击区域图。这里至少要让 base 显示并
+// 让后续 0x33 节点有归属的界面。
+func (v *VM) setMapBase(r *script.Record) {
+	payload := r.Raw
+	if len(payload) < 4 {
+		return
+	}
+	text := strings.TrimSpace(script.DecodeText(payload[4:]))
+	fields := splitNames(text)
+	if len(fields) == 0 {
+		return
+	}
+	if v.screen == nil {
+		v.beginScreen()
+	}
+	v.screen.Base = fields[0]
+	if len(fields) >= 2 {
+		// 按钮图集复用 Chara.Button：composeScreen 目前不画它，
+		// 但保留字段供后续地图节点渲染；至少 Base 已经正确。
+		v.screen.Chara.Button = fields[1]
+	}
+	v.mapMenu = true
+}
+
+// addMapDefinition 处理 op1/0x33 的三种地图子格式。
+//
+//	0x1012：`u16 kind, u16 node, u16 x, u16 y, u16 0, u16 0` 节点坐标
+//	0x0021：`u16 kind, 8×u16` + `map,cg,map,cg,...,label` 路线组
+//	0x0010：`u16 kind, 8×u16` + `MANUAL/AUTO` 操作说明
+//
+// 旧代码完全不接这三条：JUTAIJIMA 首次选关会看到空屏，FEMALEWARRIOR
+// 甚至会直接进入 C01 路线（没有任何需要点击的停止点）。
+func (v *VM) addMapDefinition(r *script.Record) {
+	payload := r.Raw
+	if len(payload) < 2 {
+		return
+	}
+	if v.screen == nil {
+		v.beginScreen()
+	}
+	kind := binary.LittleEndian.Uint16(payload[0:2])
+	switch kind {
+	case 0x1012:
+		if len(payload) < 12 {
+			return
+		}
+		node := int(binary.LittleEndian.Uint16(payload[2:4]))
+		x := int(binary.LittleEndian.Uint16(payload[4:6]))
+		y := int(binary.LittleEndian.Uint16(payload[6:8]))
+		// 节点本身不是按钮，真正可点的路线由后面的 0x0021 组定义。
+		// 把节点放进 Items 且带 W/H 会抢在按钮之前命中，点地图节点
+		// 变成“跳到 node1”这个不存在的标签。
+		_ = node
+		_ = x
+		_ = y
+		v.screen.Items = append(v.screen.Items, ScreenItem{
+			Kind: ScreenItemUnknown, X: x, Y: y, W: 0, H: 0,
+		})
+		v.screenFilled = true
+	case 0x0021, 0x0010:
+		// 8 个 u16 是节点/按钮的矩形或图标坐标；名字从偏移 18 开始。
+		body := ""
+		if len(payload) > 18 {
+			body = strings.TrimSpace(script.DecodeText(payload[18:]))
+		}
+		if body == "" {
+			return
+		}
+		fields := strings.Split(body, ",")
+		for i := range fields {
+			fields[i] = strings.TrimSpace(fields[i])
+		}
+		label := ""
+		if len(fields) > 0 {
+			label = fields[len(fields)-1]
+		}
+		if label == "" || !isMapLabel(label) {
+			return
+		}
+		if len(payload) < 18 {
+			return
+		}
+		coords := make([]int, 8)
+		for i := 0; i < 8; i++ {
+			coords[i] = int(binary.LittleEndian.Uint16(payload[2+i*2:]))
+		}
+		if kind == 0x0021 {
+			// 8 个 u16 是两组矩形（x0,y0,x1,y1）。同一组里的两张地图/
+			// CG 缩略图都跳同一个标签；两个矩形各建一个按钮。
+			for group := 0; group < 2; group++ {
+				x := coords[group*4]
+				y := coords[group*4+1]
+				w := coords[group*4+2] - x
+				h := coords[group*4+3] - y
+				if w <= 0 || h <= 0 {
+					continue
+				}
+				v.screen.Buttons = append(v.screen.Buttons, ScreenItem{
+					Kind: ScreenItemButton, X: x, Y: y, W: w, H: h, Label: label,
+				})
+			}
+		} else {
+			// MANUAL/AUTO：按出现顺序纵向排列，避免两个按钮完全重叠。
+			v.screen.Buttons = append(v.screen.Buttons, ScreenItem{
+				Kind: ScreenItemButton, X: 0, Y: 200 + 80*len(v.screen.Buttons),
+				W: v.frameW, H: 70, Label: label,
+			})
+		}
+		v.screenFilled = true
+	}
+}
+
+func isMapLabel(text string) bool {
+	if text == "" {
+		return false
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }

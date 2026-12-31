@@ -12,6 +12,9 @@ const (
 	Utf8
 	Gbk
 	Cp932
+	// Big5 是繁体中文 Windows 码页 950。追加在末尾而不是插进中间：
+	// 已有调用点可能把 Encoding 数值写进配置/缓存，插入会改变既有语义。
+	Big5
 )
 
 func CanonicalName(encoding string) Encoding {
@@ -22,6 +25,8 @@ func CanonicalName(encoding string) Encoding {
 		return Gbk
 	case "cp932", "shiftjis", "sjis", "ms932", "windows31j":
 		return Cp932
+	case "big5", "cp950", "big5hkscs", "windows950":
+		return Big5
 	default:
 		return Utf8
 	}
@@ -50,6 +55,8 @@ func DecodeText(text []byte, encoding Encoding) string {
 		return DecodeGBK(text)
 	case Cp932:
 		return DecodeCP932(text)
+	case Big5:
+		return DecodeBig5(text)
 	default:
 		return DecodeUTF16LE(text)
 	}
@@ -100,6 +107,8 @@ func Decode(encoding string, b []byte) string {
 		return DecodeGBK(b)
 	case Cp932:
 		return DecodeCP932(b)
+	case Big5:
+		return DecodeBig5(b)
 	default:
 		return DecodeUTF8(b)
 	}
@@ -113,6 +122,8 @@ func Encode(encoding string, s string) ([]byte, error) {
 		return EncodeGBK(s)
 	case Cp932:
 		return EncodeCP932(s)
+	case Big5:
+		return EncodeBig5(s)
 	default:
 		return []byte(s), nil
 	}

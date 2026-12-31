@@ -17,10 +17,14 @@ import 'core/platform/storage_access.dart';
 import 'core/settings/settings.dart';
 import 'core/text/host_text.dart';
 import 'features/library/viewmodel/library_notifier.dart';
+import 'features/shortcut/viewmodel/shortcut_notifier.dart';
+import 'features/statistics/viewmodel/usage_notifier.dart';
+import 'router/router.dart';
 
 void main() {
   runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
+    _registerShiinaRioLicenses();
     // 首帧只等这一项（平台 channel 调用，毫秒级）。原先支持目录解析、打开设置仓库、
     // 启动运行日志（含 pruneRunLogs 的目录遍历）都在 runApp 之前串行 await。
     // 桌面没有屏幕方向，只有移动端需要锁竖屏；播放页进入游戏时会再切横屏。
@@ -75,18 +79,56 @@ void main() {
       }
     }
 
+    // 桌面快捷方式热启动：应用在跑时点图标，原生侧把目录推过来直接进播放页。
+    // 冷启动同一目录在启动 Intent 里，首帧后取（见 _openPendingShortcutGame）。
+    container.read(homeShortcutServiceProvider).setOpenGameHandler((dir) async {
+      container
+          .read(routerProvider)
+          .push('/player/${Uri.encodeComponent(dir)}');
+    });
+
     runApp(UncontrolledProviderScope(
       container: container,
       child: const KizunaApp(),
     ));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(requestStorageAccess());
+      // 应用程序打开计数：每次冷启动恰一次（进程级）。放首帧后而不放在
+      // runApp 前，是因为读盘打开仓库不该挡首帧——记一笔的串行写在后台完成。
+      // 先 read 一次触发 build() 读盘，record 里的 await future 才有对象可等。
+      container.read(usageStatsProvider);
+      unawaited(
+        container
+            .read(usageStatsProvider.notifier)
+            .recordAppOpen()
+            .then<void>((_) {}, onError: (Object _, StackTrace __) {}),
+      );
+      unawaited(_openPendingShortcutGame(container));
     });
     // 非关键初始化放到 runApp 之后：运行日志（含 pruneRunLogs 的目录遍历）不参与 UI 启动。
     unawaited(_startRunLog(support));
   }, (error, stack) {
     debugPrint('uncaught zone error: $error');
   });
+}
+
+/// 冷启动时若是从桌面快捷方式打开的，先把目录取走并进对应游戏的播放页。
+///
+/// 目录取走即清空（原生侧同步清掉 pending）：之后每次回前台不会重复打开。
+/// 这里没有走 launch intent 的路由参数，因为 Android 侧给不了 Dart 路由表，
+/// 用已有容器里的 GoRouter 在首帧后 push 即可，与热启动处理器是同一条路径。
+Future<void> _openPendingShortcutGame(ProviderContainer container) async {
+  try {
+    final service = container.read(homeShortcutServiceProvider);
+    final dir = await service.takePendingDir();
+    if (dir != null && dir.isNotEmpty) {
+      container
+          .read(routerProvider)
+          .push('/player/${Uri.encodeComponent(dir)}');
+    }
+  } catch (_) {
+    // 无快捷方式通道（非 Android）：没有待打开的游戏，不影响正常启动。
+  }
 }
 
 Future<void> _startRunLog(Future<Directory> support) async {
@@ -99,6 +141,37 @@ Future<void> _startRunLog(Future<Directory> support) async {
   } catch (_) {
     // 运行日志只是诊断用途，失败不影响游戏。
   }
+}
+
+void _registerShiinaRioLicenses() {
+  LicenseRegistry.addLicense(() async* {
+    const entries = <(String, String)>[
+      (
+        'OpenShiina contributors (ShiinaRio runtime, GPL-3.0-or-later)',
+        'licenses/third_party/shiinario-GPL-3.0.txt',
+      ),
+      (
+        'OpenShiina / GARbro contributors (ShiinaRio archive formats)',
+        'licenses/third_party/shiinario-archive-NOTICE.md',
+      ),
+      (
+        'OpenShiina contributors (ShiinaRio runtime data)',
+        'licenses/third_party/shiinario-data-NOTICE.md',
+      ),
+    ];
+    for (final (package, asset) in entries) {
+      String? text;
+      try {
+        text = await rootBundle.loadString(asset);
+      } catch (_) {
+        // Local development builds may run without the manually staged notices;
+        // release APK assembly copies the same files into flutter_assets/licenses.
+      }
+      if (text != null) {
+        yield LicenseEntryWithLineBreaks(<String>[package], text);
+      }
+    }
+  });
 }
 
 Future<void> _logCrash(

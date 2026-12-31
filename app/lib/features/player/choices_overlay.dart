@@ -43,13 +43,20 @@ class ChoicesOverlay extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(
                       horizontal: 24, vertical: 4),
                   child: FilledButton.tonal(
-                    onPressed: () {
-                      onChoose(i);
-                    },
+                    // Disabled choices stay visible (greyed, untappable);
+                    // indices are unchanged so the value mapping is intact.
+                    onPressed: choices[i].disabled
+                        ? null
+                        : () {
+                            onChoose(i);
+                          },
                     child: Text(
                       choices[i].name,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
+                      style: choices[i].disabled
+                          ? const TextStyle(color: Color(0xFF9E9E9E))
+                          : null,
                     ),
                   ),
                 ),

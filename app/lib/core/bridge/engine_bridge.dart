@@ -1,505 +1,116 @@
 import 'dart:async';
 import 'dart:ffi';
-import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
-import '../diagnostics/crash.dart';
-import '../platform/app_paths.dart';
-import '../text/host_text.dart';
 import 'native.dart';
+import '../../domain/model/draw_list.dart';
+import '../../domain/model/engine_models.dart';
+import 'draw_list_codec.dart';
+import 'engine_error.dart';
+import 'engine_transport.dart';
+import '../../domain/model/scan_entry.dart';
 import 'protocol_consts.dart';
 import 'wire.dart';
 
-class KzEngineException implements Exception {
-  final String message;
-  // 状态码随异常带出：frame() 必须区分"旧库不认识 OpFrame(37)"（StatusBadRequest）与真正的
-  // 引擎错误（未 open、已 dispose…），后者若被当成"不支持"就会永久降级到旧三连 RPC。
-  final int status;
-  const KzEngineException(this.message, [this.status = KzStatus.error]);
+export '../../domain/model/scan_entry.dart';
+export '../../domain/model/engine_models.dart';
+export 'engine_error.dart';
 
-  @override
-  String toString() => 'KzEngineException: $message';
+typedef RasterTickResult = ({
+  EngineFrameSnapshot snapshot,
+  bool framePending,
+  ComposeResult? bitmap,
+  KrkrTextureResult? texture,
+});
+
+typedef KrkrTextureResult = ({
+  KrkrTextureStatus status,
+  int width,
+  int height,
+});
+
+enum KrkrTextureStatus {
+  unavailable, queued, ready, failed, resize;
+
+  bool get requiresBitmap => this == unavailable || this == failed;
 }
 
-enum EngineStep {
-  cont,
-  awaitInput,
-  awaitChoice,
-  awaitSelect,
-  wait,
-  finished,
-  faulted,
-  awaitName,
-  /// 停在主界面（标题菜单），等宿主回传点击。
-  awaitTitle,
-  /// 脚本在等影片播完，宿主播完调 [EngineBridge.movieDone]。
-  awaitMovie;
-
-  static EngineStep fromValue(int value) {
-    switch (value) {
-      case KzStep.awaitInput:
-        return EngineStep.awaitInput;
-      case KzStep.awaitChoice:
-        return EngineStep.awaitChoice;
-      case KzStep.awaitSelect:
-        return EngineStep.awaitSelect;
-      case KzStep.wait:
-        return EngineStep.wait;
-      case KzStep.finished:
-        return EngineStep.finished;
-      case KzStep.faulted:
-        return EngineStep.faulted;
-      case KzStep.awaitTitle:
-        return EngineStep.awaitTitle;
-      case KzStep.awaitMovie:
-        return EngineStep.awaitMovie;
-      case KzStep.awaitName:
-        return EngineStep.awaitName;
-      default:
-        return EngineStep.cont;
-    }
+/// 把 YU-RIS 启动配置写进 OpOpen 请求体。
+///
+/// 空串 / 0 = "自动/默认"，字段整体省略：旧库不认识 f135..f137 时不会
+/// 被当成坏请求，其它品牌的报文也与加这个功能之前逐字节相同。
+/// 单独抽出来的目的是让 [EngineBridge.open] 与 [buildOpenRequest]（测试用）
+/// 共用一份"省略规则"，避免两处各写一遍后漂移。
+void writeYurisLaunchFields(
+  KzWriter writer, {
+  String patch = '',
+  String fontFamily = '',
+  int initialFps = 0,
+}) {
+  final trimmedPatch = patch.trim();
+  final trimmedFamily = fontFamily.trim();
+  if (trimmedPatch.isNotEmpty) {
+    writer.str(KzField.yurisPatch, trimmedPatch);
+  }
+  if (trimmedFamily.isNotEmpty) {
+    writer.str(KzField.yurisFontFamily, trimmedFamily);
+  }
+  if (initialFps > 0) {
+    writer.u32(KzField.yurisInitialFps, initialFps);
   }
 }
 
-typedef OpenResult = ({
-  bool ok,
-  int width,
-  int height,
-  String title,
-  String version
-});
-typedef EngineInfo = ({
-  int width,
-  int height,
-  String title,
-  int sceneCount,
-  int entryCount
-});
-typedef EngineText = ({String speaker, String text, int awaiting});
-typedef EngineChoice = ({String name, int value});
-typedef EngineScene = ({
-  int id,
-  String name,
-  int group,
-  int index,
-  String title,
-  List<String> images,
-  bool unlocked
-});
-typedef EngineSlot = ({
-  int index,
-  String title,
-  String savedAt,
-  String summary,
-  bool exists
-});
-typedef AudioEvent = ({
-  int kind,
-  String path,
-  double volume,
-  bool loop,
-  int channel,
-  int group,
-  List<String> names,
-  int frames,
-  // 播放事件要以暂停状态起步（KAG 的 `paused` 在 `play()` 之前设置）。
-  bool paused
-});
-typedef EngineState = ({
-  String bgm,
-  int pc,
-  int scene,
-  bool animating,
-  int waitMs,
-  bool messageWindowVisible,
-  // 这一帧的对话框是否已经由引擎画进帧位图；为 true 时 Flutter 不应再叠 MessageBox。
-  bool engineMessageWindow,
-  bool awaitingName,
-  // AwaitingName 对应的如果是原版 GetYesNoMessage，宿主应显示“是/否”。
-  bool promptIsYesNo,
-  // 引擎已经把 prompt 对话框画进帧；宿主不再叠 NameDialog，文字输入只留 IME。
-  bool enginePrompt,
-  bool backlogActive,
-  bool replayActive,
-  int instructionStart,
-  String namePrompt,
-  // 引擎请求宿主执行的动作（settings/exit）；serial 单调递增用于判重。
-  String hostRequest,
-  int hostRequestSerial,
-  // 自动推进/跳过策略：当前句是否未读 + 原版两个开关 + オート速度(0..100)。
-  bool messageUnread,
-  bool ceaseSkip,
-  bool skipUnread,
-  int autoWait
-});
-typedef TextEntry = ({String id, String text, String file});
-typedef BrandInfo = ({String id, String name});
-typedef ScanEntry = ({
-  String brandId,
-  String brandName,
-  String name,
-  String directory,
-  String dataDirectory,
-  String coverPath,
-  List<String> extraDirs,
-  String scriptPath,
-  bool hasScript
-});
-typedef MapButton = ({
-  int index,
-  String image,
-  int x,
-  int y,
-  int width,
-  int height,
-  int value,
-  String label
-});
-typedef MapMask = ({bool has, int width, int height});
-typedef SelectItem = ({
-  int index,
-  String text,
-  String frame,
-  int x,
-  int y,
-  int width,
-  int height,
-  int textX,
-  int textY,
-  int alignment,
-  int defaultColor,
-  int selectColor
-});
-typedef EngineFrame = ({int width, int height, Uint8List pixels});
-// 引擎排版好的一段文字。原生层不再带字体，Flutter 只按这些参数把字画上去：
-// x/y 是基线起点，width 是这一行的可用宽度（对齐用它算），color/outline 是 0xAARRGGBB。
-typedef TextRun = ({
-  String text,
-  int x,
-  int y,
-  int size,
-  int color,
-  int outline,
-  int shadow,
-  int align,
-  int width,
-  bool bold
-});
-// 一帧的文字快照。引擎在合成阶段就排好版（折行、基线、颜色），宿主只负责按
-// [TextRun] 画出来；旧库不返回 f104 时是空列表，宿主退化成"只画位图"。
-typedef TextRunSnapshot = List<TextRun>;
-// OpFrame(37) 返回的"一帧快照"：text/state/audio 用的字段号与旧 op 完全一致，
-// 因此和 text()/state()/audio() 共用同一套解析函数（_parseText/_parseState/_parseAudio）。
-// runs 是这一帧要叠上去的文字（f104）；旧库不返回该字段时为空列表。
-typedef EngineFrameSnapshot = ({
-  EngineStep step,
-  EngineText text,
-  EngineState state,
-  List<AudioEvent> audio,
-  TextRunSnapshot runs
-});
-// OpCompose 的结果：dirty 为假表示这一帧字节没变（Go 侧一个字节都不写），
-// runs 仍是最近一次合成收进来的那一批；为真时 dst 已被写满，runs 属于这一帧。
-// width/height 是引擎当前画布尺寸（0 表示旧库没返回）。游戏切换分辨率时
-// （krkr 的启动选项窗口 480x280 -> 正片 1920x1080）宿主据此重新分配缓冲。
-typedef ComposeResult = ({bool dirty, TextRunSnapshot runs, int width, int height});
-typedef SlotPreview = ({
-  String savedAt,
-  String summary,
-  String speaker,
-  String text,
-  int width,
-  int height,
-  Uint8List pixels
-});
-typedef CgGroup = ({String name, List<CgVariant> variants});
-// 一个 CG 变体：images 是合成用的图层名，unlocked 来自全局存档的解锁位。
-typedef CgVariant = ({List<String> images, bool unlocked});
-// 主界面菜单项。坐标/尺寸是游戏坐标系（1024x768 那一套），
-// 宿主按 FramePainter 的缩放比换算成逻辑像素。
-typedef TitleMenuItem = ({
-  String key,
-  String label,
-  int x,
-  int y,
-  int width,
-  int height,
-  bool enabled
-});
-// 待播影片：path 是绝对路径（宿主交给 fvp），serial 用来判重。
-typedef MovieRequest = ({String path, int serial, double audioGain});
-typedef DetectResult = ({String brandId, String brandName});
-
-// 取请求头里的 seq：每条通道的所有 RPC 共用一个回包端口，靠 seq 配对，
-// 所以 worker 的每条回包都必须带上请求里的 seq（包括 native 库加载失败的兜底应答）。
-int _requestSeq(Object? message) {
-  if (message is! Uint8List || message.length < 12) {
-    return 0;
-  }
-  return ByteData.sublistView(message).getUint32(8, Endian.little);
-}
-
-// 参数 = [回包端口, native 库的基名, 字形光栅化端口]：基名决定 worker 打开
-// libenginego 还是 libenginec（作品走哪个内核由主 isolate 在 spawn 时定，worker
-// 内不再二次判断）。第三项非空表示要安装宿主字形 hook：C 侧在 **调用线程** 上
-// 同步回调，所以 NativeCallable 只能由这个 isolate 创建（见 host_text.dart）。
-// 注意：字形 hook 是进程级全局变量，一旦本 worker 装上，**任何** 调用 enginec
-// 的线程都会被回调进来。所以 enginec 只允许由本 isolate 调 KzcEngineInvoke
-// （EngineBridge.spawn 因此不为 enginec 起 compose worker）。
-// ready 消息 = [worker 的请求端口, engine handle 地址(int)]。地址为 0 表示 handle
-// 没建起来（native 库缺失等）：主 isolate 据此跳过 compose worker，两个 worker 都照旧
-// 对每个请求回错误响应。
-void _engineWorkerMain(List<Object?> args) {
-  final mainPort = args[0] as SendPort;
-  final nativeLibrary = args[1] as String;
-  final rasterizerPort = args.length > 2 ? args[2] as SendPort? : null;
-  final crashLogDir = args.length > 3 ? args[3] as String? ?? '' : '';
-  final incoming = ReceivePort();
-  NativeEngineBindings? bindings;
-  Pointer<Void>? handle;
-  Object? failure;
-  try {
-    bindings = NativeEngineBindings.open(nativeLibrary);
-    // 原生崩溃日志要早于 create()：从建引擎到进游戏的每一步都可能被信号打死，
-    // 报告只能由 C++ 侧 signal 处理器写进私有目录（见 core/diagnostics/crash.dart）。
-    if (crashLogDir.isNotEmpty) {
-      installNativeCrashLog(bindings.library, crashLogDir);
-    }
-    // 必须早于 create()：引擎一建好就可能开始排版，晚注册会让前几帧白走 FreeType。
-    if (rasterizerPort != null) {
-      installHostText(bindings.library, rasterizerPort);
-    }
-    handle = bindings.create();
-  } catch (error) {
-    failure = error;
-  }
-  final created = handle;
-  if (created == null) {
-    mainPort.send(<Object?>[incoming.sendPort, 0]);
-    incoming.listen((message) {
-      final parts = message as List;
-      final reply = parts[1] as SendPort;
-      // shutdown（parts[0]==null）也要回 ack，否则 dispose 等不到。
-      if (parts[0] == null) {
-        incoming.close();
-        reply.send(Uint8List(0));
-        // create() 之前 hook 已经装上：这个 isolate 退出前必须注销，否则 C 侧
-        // 全局指针指向已销毁的回调。
-        uninstallHostText();
-        return;
-      }
-      reply.send(kzBuildErrorResponse(_requestSeq(parts[0]), '$failure'));
-    });
-    return;
-  }
-  final engine = bindings!;
-  // 把 handle 地址交给主 isolate：它据此 spawn compose worker —— 两个 worker 共享同一个
-  // 引擎实例，Go 侧按 uintptr 在 handles 表里查到同一个 *handle。
-  mainPort.send(<Object?>[incoming.sendPort, created.address]);
-  Pointer<Void>? owned = created;
-  incoming.listen((message) {
-    final parts = message as List;
-    final reply = parts[1] as SendPort;
-    if (parts[0] == null) {
-      final h = owned;
-      owned = null;
-      incoming.close();
-      reply.send(Uint8List(0));
-      // 先 destroy 再注销 hook：注销会先把 C 侧指针置空，但中间若还有渲染线程，
-      // 顺序反了就会调到已关闭的 NativeCallable。
-      if (h != null) {
-        engine.destroy(h);
-      }
-      uninstallHostText();
-      return;
-    }
-    final request = parts[0] as Uint8List;
-    try {
-      reply.send(engine.invoke(owned!, request));
-    } catch (error) {
-      reply.send(kzBuildErrorResponse(_requestSeq(request), '$error'));
-    }
-  });
-}
-
-// compose 专用 worker：只跑 OpCompose，参数是 [回包/控制端口, engine handle 地址, native 库基名]。
-//
-// 它不创建也不销毁 handle —— 句柄归属权始终在主 worker 手里，这里拿到的只是一个整数地址，
-// 用 Pointer.fromAddress 还原后直接交给 KzEngineInvoke。Go 侧每次调用都用 uintptr 在
-// handles 表里查同一个 *handle：OpCompose 走 composeMu、其余 op 走 mu，锁顺序固定为
-// composeMu → mu（见 enginego/capi/capi.go 的 dispatchCompose），两个线程并发调用
-// 是设计允许的，因此两个 isolate 共享同一个句柄值是安全的。
-//
-// 库基名必须与主 worker 一致：两个 isolate 打开同一份库，handle 才属于同一张句柄表。
-//
-// 生命周期：收到 shutdown（null）时只关闭自己的输入口并回 ack，绝不 destroy。
-// 主 isolate 必须先等到这个 ack 才能让主 worker destroy handle —— listen 回调是串行
-// 执行的，ack 只会在排在它前面的消息（含其中的同步 FFI 调用）彻底跑完之后才发出，
-// 所以 ack 到手就等于"本 isolate 不会再碰这个指针"，此后 destroy 才是内存安全的。
-void _composeWorkerMain(List<Object?> args) {
-  final mainPort = args[0] as SendPort;
-  final handle = Pointer<Void>.fromAddress(args[1] as int);
-  final nativeLibrary = args[2] as String;
-  final incoming = ReceivePort();
-  mainPort.send(incoming.sendPort);
-  NativeEngineBindings? bindings;
-  try {
-    bindings = NativeEngineBindings.open(nativeLibrary);
-  } catch (_) {
-    // native 库打不开就直接退出：主 isolate 的 onExit 会把这条通道标记为已死并 reject
-    // 在飞请求，composeIsolate() 之后每一帧都回退到主 worker 的合成路径，画面不冻结。
-    incoming.close();
-    return;
-  }
-  final engine = bindings;
-  incoming.listen((message) {
-    final parts = message as List;
-    final reply = parts[1] as SendPort;
-    if (parts[0] == null) {
-      incoming.close();
-      reply.send(Uint8List(0));
-      return;
-    }
-    final request = parts[0] as Uint8List;
-    try {
-      reply.send(engine.invoke(handle, request));
-    } catch (error) {
-      reply.send(kzBuildErrorResponse(_requestSeq(request), '$error'));
-    }
-  });
-}
-
-// 一条"主 isolate ↔ 某个 worker isolate"的 RPC 通道：一个请求端口、一个共享回包端口、
-// 一张 seq→completer 配对表、独立的 seq 计数器，外加错误/退出端口。
-// 主 worker 与 compose worker 各持一条：端口不同、配对表与 seq 空间互不相干，
-// 两条通道同时有请求在飞也不会串号。
-class _WorkerChannel {
-  _WorkerChannel(this._port, this._inbox, this._errors, this._exits) {
-    _inbox.listen(_onResponse);
-    _errors.listen(_onError);
-    _exits.listen(_onExit);
-  }
-
-  final SendPort _port;
-  final ReceivePort _inbox;
-  final ReceivePort _errors;
-  final ReceivePort _exits;
-  final Map<int, Completer<Uint8List>> _pending = <int, Completer<Uint8List>>{};
-  // isolate 自己死掉（native 崩溃等）时用它叫醒 shutdown：否则等 ack 会永久挂住。
-  final Completer<void> _exited = Completer<void>();
-  int _seq = 0;
-  bool _closed = false;
-
-  /// isolate 已经退出（或崩溃）：在飞调用已被 reject，新的调用没有意义。
-  bool get dead => _exited.isCompleted;
-
-  // 跳过 0 与仍在飞的号：32 位回绕时才可能撞上。
-  int _nextSeq() {
-    var seq = _seq;
-    do {
-      seq = (seq + 1) & 0xFFFFFFFF;
-    } while (seq == 0 || _pending.containsKey(seq));
-    _seq = seq;
-    return seq;
-  }
-
-  Future<KzReader> invoke(int op, Uint8List payload) async {
-    if (_closed) {
-      throw const KzEngineException('engine bridge is closed');
-    }
-    final seq = _nextSeq();
-    final completer = Completer<Uint8List>();
-    _pending[seq] = completer;
-    try {
-      _port.send(<Object?>[kzBuildRequest(op, seq, payload), _inbox.sendPort]);
-      final raw = await completer.future;
-      final response = kzParseResponse(raw);
-      if (response.status != KzStatus.ok) {
-        throw KzEngineException(
-            response.reader.str(KzField.f42), response.status);
-      }
-      return response.reader;
-    } finally {
-      // 正常回包、被 reject、发起方提前放弃，都要把占位清掉，否则回绕时会误判 seq 占用。
-      _pending.remove(seq);
-    }
-  }
-
-  // 用响应头里的 seq 找回发起这次调用的 completer；迟到/未知 seq 直接丢弃。
-  void _onResponse(Object? message) {
-    if (message is! Uint8List || message.length < 16) {
-      // 这个端口上只会有响应报文：出现短包说明协议已经错乱，
-      // 不能让在飞请求静默挂死，统一报错。
-      rejectPending('malformed engine response');
-      return;
-    }
-    final seq = ByteData.sublistView(message).getUint32(8, Endian.little);
-    final completer = _pending.remove(seq);
-    if (completer == null || completer.isCompleted) {
-      return;
-    }
-    completer.complete(message);
-  }
-
-  void _onError(Object? error) {
-    rejectPending('engine isolate error: $error');
-  }
-
-  void _onExit(Object? _) {
-    if (!_exited.isCompleted) {
-      _exited.complete();
-    }
-    rejectPending('engine isolate exited');
-  }
-
-  // isolate 出错/退出后回包永远不会来：在飞调用必须以异常结束，而不是永久挂住。
-  void rejectPending(String message) {
-    if (_pending.isEmpty) {
-      return;
-    }
-    final pending = _pending.values.toList(growable: false);
-    _pending.clear();
-    for (final completer in pending) {
-      if (!completer.isCompleted) {
-        completer.completeError(KzEngineException(message));
-      }
-    }
-  }
-
-  // 请 worker 关掉自己的输入口并回 ack。返回即代表该 isolate 不会再发起新的 FFI 调用
-  // （回调串行，ack 排在它前面所有消息之后）；isolate 已经死过时由 dead 立刻叫醒，不空等。
-  Future<void> shutdown() async {
-    if (_closed) {
-      return;
-    }
-    _closed = true;
-    final ack = ReceivePort();
-    _port.send(<Object?>[null, ack.sendPort]);
-    await Future.any<void>(<Future<void>>[
-      ack.first.then<void>((_) {}),
-      _exited.future,
-    ]);
-    ack.close();
-  }
-
-  void close() {
-    _inbox.close();
-    _errors.close();
-    _exits.close();
-  }
+/// 构造 OpOpen 的请求体（与 [EngineBridge.open] 完全同一份编码）。
+///
+/// 独立成顶层函数是为了能在纯 Dart 测试里断言 wire 字段号与省略语义，
+/// 不需要加载原生库或起 isolate。
+Uint8List buildOpenRequest({
+  required String dir,
+  String brandId = '',
+  List<String> extraDirs = const <String>[],
+  String cacheDir = '',
+  String yurisPatch = '',
+  String yurisFontFamily = '',
+  int yurisInitialFps = 0,
+}) {
+  final writer = KzWriter();
+  writer.str(KzField.f1, dir);
+  writer.str(KzField.f44, brandId);
+  writer.strList(KzField.f7, extraDirs);
+  writer.str(KzField.f10, cacheDir);
+  writeYurisLaunchFields(
+    writer,
+    patch: yurisPatch,
+    fontFamily: yurisFontFamily,
+    initialFps: yurisInitialFps,
+  );
+  return writer.takeBytes();
 }
 
 class EngineBridge {
   // 逻辑通道：pointer/advance/run/frame/audio/save/scenes… 全部走它。
-  final _WorkerChannel _main;
-  final Isolate _isolate;
-  // compose 专用通道：只跑 OpCompose，从而与逻辑 RPC 真正并发。
+  final EngineTransport _transport;
+  EngineRpcChannel get _main => _transport.logic;
+  // compose 专用通道：只跑 OpCompose。Go 侧自 1.0.4 回退后 OpCompose 与其余 op
+  // 同持 mu 串行执行（见 enginego/capi/capi.go 的 dispatchCompose），并不真并发；
+  // 独立通道只避免合成在 Dart 通道上排队堵住逻辑 RPC。
   // null 表示第二个 worker 没能起来（handle 没建起来或 spawn 失败）：此时
   // composeIsolate() 直接回退到 _main 的合成路径，行为与只有一个 worker 时一致。
-  final _WorkerChannel? _compose;
-  final Isolate? _composeIsolate;
+  /// 最近一次 drawList() 带回的文字覆盖层（与清单一同解析）。
+  TextRunSnapshot _lastRunsFromDrawList = const <TextRun>[];
+
+  /// 引擎是否支持 GPU 合成清单。首次探测成功后置位；判定"不支持"后永久
+  /// 关闭（避免每帧多一次空 RPC）。旧库/非 yuris 品牌一开始就是 false。
+  bool _drawListSupported = true;
+  bool get drawListSupported => _drawListSupported;
+  void disableDrawList() { _drawListSupported = false; }
+
+  /// 取最近一次 drawList() 的文字 layer（清单路径专用）。
+  TextRunSnapshot get lastDrawListRuns => _lastRunsFromDrawList;
+
+  EngineRpcChannel? get _compose => _transport.compose;
   bool _closed = false;
 
   /// 引擎是否"一帧一调用"自主推进（krkr 内核：每次 run/advance 恰好跑一个
@@ -511,115 +122,81 @@ class EngineBridge {
   /// 每个 16ms tick 都烧掉 120ms 的整帧软件渲染——这正是"有动画时帧率很低、很卡"
   /// 的来源。krkr 每 tick 只该推进一帧：引擎侧动画按真实时间走，不走预算。
   final bool frameDriven;
+
+  /// OpCompose 的输出格式由原生库决定。Go 的 capi 统一输出 BGRA，
+  /// C++ KiriKiri 直接输出 RGBA；品牌内部的显存格式不影响此契约。
+  final bool composeBgra;
   // 合成缓冲持久复用：原先每帧 calloc+free 3.69MB 会造成持续 GC 压力，
   // 分辨率不变时同一块内存可以一直用。两条通道共用同一块缓冲也不会并发写：
-  // 调用方单飞，同一时刻最多只有一个 compose 在飞（Go 侧另有 composeMu 兜底）。
+  // 调用方单飞，同一时刻最多只有一个 compose 在飞（Go 侧另以 composeMu → mu
+  // 整段持逻辑锁串行兜底，见 enginego/capi/capi.go 的 dispatchCompose）。
   Pointer<Uint8>? _composeBuf;
   int _composeBufSize = 0;
   // 记录在飞的 compose：dispose 时必须等它写完再释放缓冲，否则会踩已释放内存。
-  Future<KzReader>? _composeFlight;
+  ({Future<KzReader> reply, Uint8List pixels})? _composeFlight;
+  final _nativeComposePixels = Expando<Pointer<Uint8>>();
+
+  /// Allocates a presentation buffer. KRKR can write straight into the pixel
+  /// ring across isolates, so the UI isolate does not copy every decoded frame.
+  Uint8List allocateComposePixels(int length) {
+    if (!frameDriven && !rasterFramesSupported) return Uint8List(length);
+    final pointer = malloc<Uint8>(length);
+    final pixels = pointer.asTypedList(length, finalizer: malloc.nativeFree);
+    _nativeComposePixels[pixels] = pointer;
+    return pixels;
+  }
   // 旧库不认识 OpFrame(37) 时会回 StatusBadRequest；撞到一次即置 false，
   // 之后调用方直接走 text+state+audio 三连 RPC（等价旧行为），不再白跑一个失败往返。
   bool _frameSupported = true;
+  bool _rasterFramesSupported = false;
+  bool get rasterFramesSupported => _rasterFramesSupported;
 
-  EngineBridge._(this._main, this._isolate, this._compose, this._composeIsolate,
-      {required this.frameDriven});
+  String _brandId = '';
+  String get brandId => _brandId;
+  String _engineVariant = '';
+  String get engineVariant => _engineVariant;
 
-  /// [nativeLibrary] 是要加载的引擎库基名：`enginego`（Go 引擎）或 `enginec`
+  /// 同为 brandId == kaguya 时区分 classic 与 VRM/gamesys 子引擎：
+  /// 只有 classic 把标题/菜单/历史/设置全部自绘进帧，才能安全关掉宿主覆盖层。
+  bool get isKaguyaClassic =>
+      _brandId == 'kaguya' && _engineVariant == 'kaguya-classic';
+
+  bool _playbackFramesSupported = false;
+  bool get playbackFramesSupported => _playbackFramesSupported;
+
+  EngineBridge._(this._transport,
+      {required this.frameDriven, required this.composeBgra});
+
+  /// [nativeLibrary] 是要加载的引擎库基名：`enginego`（Go 引擎）或 `enginekr`
   /// （C++ KiriKiri 内核）。两个 worker 必须打开同一份库，handle 才属于同一张句柄表。
   ///
-  /// 走 enginec 时会顺带装上宿主字形 hook（见 `core/text/host_text.dart`）：C 侧
+  /// 走 enginekr 时会顺带装上宿主字形 hook（见 `core/text/host_text.dart`）：C 侧
   /// 在调用 `KzcEngineInvoke` 的线程上同步回调，而 `NativeCallable.isolateLocal`
   /// 只允许在创建它的那个 isolate 上被调用。hook 是进程级全局函数指针，compose
-  /// worker 一旦也调 enginec（合成阶段必然排版文字），回调就会跨 isolate 进来 ——
-  /// 那是未定义行为。所以 enginec 不启动 compose worker：OpCompose 回退到主 worker，
+  /// worker 一旦也调 enginekr（合成阶段必然排版文字），回调就会跨 isolate 进来 ——
+  /// 那是未定义行为。所以 enginekr 不启动 compose worker：OpCompose 回退到主 worker，
   /// `composeIsolate()` 内部本来就有一条等价且已验证的回退路径。
   ///
-  /// 代价可以忽略：`enginec::engine_core::invoke` 本来就是所有 op 共用一把 mutex
-  /// （见 enginec/include/enginec/feature/engine.cppm），两个 worker 对 enginec 也
-  /// 从不真并发；只有 Go 引擎的 composeMu/mu 双锁才需要独立通道。
-  static Future<EngineBridge> spawn({String nativeLibrary = 'enginego'}) async {
-    final ready = ReceivePort();
-    final inbox = ReceivePort();
-    final errors = ReceivePort();
-    final exits = ReceivePort();
-    // 字形光栅化服务跑在 root isolate（调用 spawn 的这个）：dart:ui 的文字/
-    // 图像 API 只有这里保证可用。服务是进程内单例（main.dart 启动时已经建好，
-    // 这里 ensure 只是兜底），生命周期跟着进程走，不由单个引擎实例关闭——
-    // 播放页退出后马上又进下一部作品时，worker 会重新连同一个端口。
-    final rasterizer =
-        nativeLibrary == 'enginec' ? HostTextRasterizer.ensure() : null;
-    // 原生崩溃日志目录与 Dart 崩溃日志同一个（<appPrivate>/crashes）：signal
-    // 处理器要尽早拿到目录，所以随 spawn 传给 worker，在 create() 之前装好。
-    String crashLogDir = '';
-    try {
-      final support = await appPrivateDirectory();
-      crashLogDir = '${support.path}/crashes';
-    } catch (_) {
-      // 目录解析失败就让崩溃报告退化到 stderr/logcat，不影响启动。
-    }
-    // errorsAreFatal: false —— worker 里的未捕获异常经 errors 端口回报，在飞请求全部 reject；
-    // 真死了还有 exits 端口叫醒等待方（原实现只有一个 ready 端口，请求会永久挂住）。
-    try {
-      final isolate = await Isolate.spawn<List<Object?>>(
-        _engineWorkerMain,
-        <Object?>[ready.sendPort, nativeLibrary, rasterizer?.sendPort, crashLogDir],
-        onError: errors.sendPort,
-        onExit: exits.sendPort,
-        errorsAreFatal: false,
-      );
-      final hello = await ready.first as List;
-      ready.close();
-      // handle 由主 worker 创建（ready 消息里带回地址），compose worker 只拿这个地址用。
-      final handleAddress = hello[1] as int;
-      _WorkerChannel? compose;
-      Isolate? composeIsolate;
-      if (handleAddress != 0 && rasterizer == null) {
-        // compose worker 用自己的一套端口：回包/错误/退出三对都与主 worker 独立，
-        // 一边死掉不影响另一边，配对表也不会串号。
-        final composeReady = ReceivePort();
-        final composeInbox = ReceivePort();
-        final composeErrors = ReceivePort();
-        final composeExits = ReceivePort();
-        try {
-          composeIsolate = await Isolate.spawn<List<Object?>>(
-            _composeWorkerMain,
-            <Object?>[composeReady.sendPort, handleAddress, nativeLibrary],
-            onError: composeErrors.sendPort,
-            onExit: composeExits.sendPort,
-            errorsAreFatal: false,
-          );
-          final composePort = await composeReady.first as SendPort;
-          composeReady.close();
-          compose = _WorkerChannel(
-              composePort, composeInbox, composeErrors, composeExits);
-        } catch (_) {
-          // 第二个 isolate 起不来不该拖垮引擎：回收它的端口，
-          // composeIsolate() 会走主 worker 的合成路径，画面照出，只是与逻辑 RPC 串行。
-          composeIsolate?.kill();
-          composeReady.close();
-          composeInbox.close();
-          composeErrors.close();
-          composeExits.close();
-          compose = null;
-          composeIsolate = null;
-        }
-      }
-      return EngineBridge._(
-        _WorkerChannel(hello[0] as SendPort, inbox, errors, exits),
-        isolate,
-        compose,
-        composeIsolate,
-        frameDriven: nativeLibrary == 'enginec',
-      );
-    } catch (_) {
-      // 起不来时（native 库缺失等）端口全部回收：留着就是四个收不到消息的 ReceivePort。
-      ready.close();
-      inbox.close();
-      errors.close();
-      exits.close();
-      rethrow;
-    }
+  /// 代价可以忽略：`enginekr::engine_core::invoke` 本来就是所有 op 共用一把 mutex
+  /// （见 other/enginekr/include/enginekr/feature/engine.cppm），两个 worker 对 enginekr 也
+  /// 从不真并发；Go 引擎自 1.0.4 回退后 OpCompose 同样整段持 mu（composeMu → mu，
+  /// 见 enginego/capi/capi.go 的 dispatchCompose），与逻辑 op 串行。
+  /// [composeWorker] 为 false 时不起 compose 专用 isolate：游戏库扫描只发
+  /// op 23、永远不合成，第二个 worker 纯属浪费（spawn 成本 + 常驻内存）。
+  /// 播放页保持默认 true：独立通道只隔离 Dart 侧通道排队，合成仍与逻辑 RPC 串行。
+  static Future<EngineBridge> spawn({
+    String nativeLibrary = 'enginego',
+    bool composeWorker = true,
+  }) async {
+    final transport = await EngineTransport.spawn(
+      nativeLibrary: nativeLibrary,
+      composeWorker: composeWorker,
+    );
+    return EngineBridge._(
+      transport,
+      frameDriven: nativeLibrary == 'enginekr',
+      composeBgra: nativeLibrary == 'enginego',
+    );
   }
 
   static String nativeVersion({String nativeLibrary = 'enginego'}) =>
@@ -633,17 +210,18 @@ class EngineBridge {
     return _main.invoke(op, payload);
   }
 
-  Future<void> dispose() async {
-    if (_closed) {
-      return;
-    }
+  Future<void>? _disposing;
+
+  Future<void> dispose() => _disposing ??= _dispose();
+
+  Future<void> _dispose() async {
     _closed = true;
     // 1) 先等在飞的 compose 收尾：这次合成可能已把 _composeBuf.address 交给 Go 侧写入，
     //    此刻 free 会让 Go 写进已释放的内存。_closed 已置位，新的 compose 不会开始。
     final flight = _composeFlight;
     if (flight != null) {
       try {
-        await flight;
+        await flight.reply;
       } catch (_) {}
     }
     // 2) 关 compose worker 的输入口并等 ack。必须早于第 4 步：主 worker 的 shutdown 会
@@ -662,19 +240,8 @@ class EngineBridge {
     if (buffer != null) {
       calloc.free(buffer);
     }
-    // 4) 再关主 worker：它的 shutdown 分支里 destroy(handle) 并回 ack。
-    //    两个 worker 都可能已经死过：channel 内部让 ack 与 exit 竞速，不会无谓地等。
-    await _main.shutdown();
-    // 5) 两个 isolate 都确认不再执行 FFI 之后才 kill；此后回包不会再来，在飞请求全部 reject。
-    //    主 worker 的 shutdown 分支已经先 destroy 引擎、再 uninstallHostText，所以
-    //    C 侧的字形 hook 到这一步必然已经置空，不需要（也不能）在 root isolate 这里
-    //    再动 NativeCallable——它不是这个 isolate 创建的。
-    _composeIsolate?.kill();
-    _isolate.kill();
-    _main.rejectPending('engine bridge is closed');
-    compose?.rejectPending('engine bridge is closed');
-    _main.close();
-    compose?.close();
+    // The transport owns the native handle and all isolate ports.
+    await _transport.close();
   }
 
   EngineStep _stepOf(KzReader reader) =>
@@ -695,6 +262,13 @@ class EngineBridge {
         names: sub.strList(KzField.f70),
         frames: sub.u32(KzField.f71),
         paused: sub.boolean(KzField.audioPaused),
+        startMs: sub.u32(KzField.audioStartMs),
+        serial: sub.u32(KzField.audioSerial),
+        loopStartMs: sub.u32(KzField.audioLoopStartMs),
+        loopEndMs: sub.u32(KzField.audioLoopEndMs),
+        fadeInMs: sub.u32(KzField.audioFadeInMs),
+        // Absent rate means the legacy 1.0, not silence.
+        rate: sub.has(KzField.audioRate) ? sub.f64(KzField.audioRate) : 1.0,
       ));
     });
     return out;
@@ -713,6 +287,15 @@ class EngineBridge {
   static TextRunSnapshot _parseTextRuns(KzReader reader) {
     final out = <TextRun>[];
     reader.each(KzField.textRuns, (run) {
+      final bands = <TextRevealBand>[];
+      run.each(KzField.runRevealBands, (band) {
+        final left = band.i32(1);
+        final right = band.i32(2);
+        final opacity = band.u32(3);
+        if (right > left && opacity > 0 && opacity <= 64) {
+          bands.add((left: left, right: right, opacity: opacity));
+        }
+      });
       out.add((
         text: run.str(KzField.runText),
         x: run.i32(KzField.f13),
@@ -721,9 +304,41 @@ class EngineBridge {
         color: run.u32(KzField.runColor),
         outline: run.u32(KzField.runOutline),
         shadow: run.i32(KzField.runShadow),
+        color2: run.u32(KzField.runColor2),
+        hasColor2: run.boolean(KzField.runHasColor2),
+        gradation: run.u32(KzField.runGradation),
+        strokeColor: run.u32(KzField.runStrokeColor),
+        strokeWidth: run.i32(KzField.runStrokeWidth),
+        shadowX: run.i32(KzField.runShadowX),
+        shadowY: run.i32(KzField.runShadowY),
+        shadowColor: run.u32(KzField.runShadowColor),
         align: run.u32(KzField.runAlign),
         width: run.i32(KzField.runWidth),
         bold: run.boolean(KzField.runBold),
+        fontFamily: run.str(KzField.runFontFamily),
+        image: run.str(KzField.runImage),
+        imageWidth: run.i32(KzField.runImageWidth),
+        imageHeight: run.i32(KzField.runImageHeight),
+        imageTint: run.u32(KzField.runTint),
+        imageHasTint: run.boolean(KzField.runHasTint),
+        rotation: run.f64(KzField.runRotation),
+        // Alpha is only written when the run carries one; absent = opaque.
+        alpha: run.has(KzField.runAlpha)
+            ? run.f64(KzField.runAlpha).clamp(0.0, 1.0).toDouble()
+            : 1.0,
+        vertical: run.boolean(KzField.runVertical),
+        order: run.i32(KzField.runOrder),
+        layer: run.i32(KzField.runLayer),
+        wipeOrder: run.i32(KzField.runWipeOrder),
+        wipeLayer: run.i32(KzField.runWipeLayer),
+        wipePartition: run.i32(KzField.runWipePartition),
+        wipeOld: run.boolean(KzField.runWipeOld),
+        seq: run.i32(KzField.runSeq),
+        seqBefore: run.boolean(KzField.runSeqBefore),
+        clipWidth: run.i32(KzField.runClipWidth),
+        revealBands: bands.isEmpty
+            ? const <TextRevealBand>[]
+            : List<TextRevealBand>.unmodifiable(bands),
       ));
     });
     return out;
@@ -741,6 +356,7 @@ class EngineBridge {
       awaitingName: reader.boolean(KzField.f47),
       promptIsYesNo: reader.boolean(KzField.f92),
       enginePrompt: reader.boolean(KzField.f103),
+      promptMaxLength: reader.u32(KzField.promptMaxLength),
       backlogActive: reader.boolean(KzField.f48),
       replayActive: reader.boolean(KzField.f49),
       instructionStart: reader.u32(KzField.f60),
@@ -751,27 +367,47 @@ class EngineBridge {
       ceaseSkip: reader.boolean(KzField.f89),
       skipUnread: reader.boolean(KzField.f90),
       autoWait: reader.u32(KzField.f91),
+      autoActive: (reader.u32(KzField.playbackModes) & 1) != 0,
+      skipActive: (reader.u32(KzField.playbackModes) & 2) != 0,
     );
   }
 
+  /// 打开游戏目录。
+  ///
+  /// [yurisPatch]/[yurisFontFamily]/[yurisInitialFps] 是 YU-RIS 专属的可选
+  /// 启动配置（字段号见 [KzField.yurisPatch]）。默认值即"不携带"，与加这些
+  /// 字段之前的报文逐字节相同；Go 侧旧库忽略未知字段，其它品牌也根本不读。
+  /// 谁该带这三个值由调用方（PlayerNotifier/PlayerScreen）决定，这里只做编码。
   Future<OpenResult> open({
     required String dir,
     String brandId = '',
     List<String> extraDirs = const <String>[],
     String cacheDir = '',
+    String yurisPatch = '',
+    String yurisFontFamily = '',
+    int yurisInitialFps = 0,
   }) async {
-    final writer = KzWriter();
-    writer.str(KzField.f1, dir);
-    writer.str(KzField.f44, brandId);
-    writer.strList(KzField.f7, extraDirs);
-    writer.str(KzField.f10, cacheDir);
-    final reader = await _invoke(KzOp.open, writer.takeBytes());
+    final payload = buildOpenRequest(
+      dir: dir,
+      brandId: brandId,
+      extraDirs: extraDirs,
+      cacheDir: cacheDir,
+      yurisPatch: yurisPatch,
+      yurisFontFamily: yurisFontFamily,
+      yurisInitialFps: yurisInitialFps,
+    );
+    final reader = await _invoke(KzOp.open, payload);
+    _playbackFramesSupported = reader.boolean(KzField.playbackFrames);
+    _rasterFramesSupported = reader.boolean(KzField.rasterFrames);
+    _brandId = reader.has(KzField.f44) ? reader.str(KzField.f44) : brandId;
+    _engineVariant = reader.has(KzField.f8) ? reader.str(KzField.f8) : '';
     return (
       ok: reader.boolean(KzField.f1),
       width: reader.u32(KzField.f2),
       height: reader.u32(KzField.f3),
       title: reader.str(KzField.f4),
       version: reader.str(KzField.f5),
+      brandId: reader.has(KzField.f44) ? reader.str(KzField.f44) : brandId,
     );
   }
 
@@ -786,11 +422,15 @@ class EngineBridge {
     );
   }
 
-  Future<bool> start({int entryId = 0}) async {
+  /// 新库附带首个逻辑步的结果。旧库仍可启动，但不在这里猜测 step。
+  Future<EngineStep?> start({int entryId = 0}) async {
     final writer = KzWriter();
     writer.u32(KzField.f8, entryId);
     final reader = await _invoke(KzOp.start, writer.takeBytes());
-    return reader.boolean(KzField.f1);
+    if (!reader.boolean(KzField.f1)) {
+      throw const KzEngineException('engine start failed');
+    }
+    return reader.has(KzField.f10) ? _stepOf(reader) : null;
   }
 
   Future<EngineStep> run({required int budget}) async {
@@ -801,6 +441,116 @@ class EngineBridge {
 
   Future<EngineStep> advance() async =>
       _stepOf(await _invoke(KzOp.advance, Uint8List(0)));
+
+  /// Advance one display tick in the engine and return its presentation data.
+  /// An unaccepted action is retried on the next tick, not with another RPC
+  /// in the same tick; the returned frame may contain its release sample.
+  Future<EnginePlaybackFrame> playbackFrame({
+    int action = KzPlaybackInput.none,
+    int pointerOp = 0,
+    int x = -1,
+    int y = -1,
+    int key = 0,
+    int wheel = 0,
+    bool hasCursor = false,
+    bool auto = false,
+    bool skip = false,
+    bool requestSnapshot = false,
+    required EngineStep previousStep,
+    bool requestDrawList = true,
+    bool transitionPSC = false,
+    int retainedListSig = 0,
+    int pauseMs = 0,
+    EngineMovieProgress? movieProgress,
+  }) async {
+    final writer = KzWriter();
+    writer.u32(KzField.f9, action);
+    writer.u32(KzField.f10, previousStep.index);
+    if (action == KzPlaybackInput.releaseAll && pauseMs > 0) {
+      writer.u32(KzField.playbackPauseMs, pauseMs > 0xFFFFFFFF ? 0xFFFFFFFF : pauseMs);
+    }
+    if (action == KzPlaybackInput.pointer) {
+      writer.u32(KzField.f12, pointerOp);
+    } else if (action == KzPlaybackInput.key) {
+      writer.u32(KzField.f58, key);
+    } else if (action == KzPlaybackInput.wheel) {
+      writer.i32(KzField.f59, wheel);
+    }
+    if (hasCursor || action == KzPlaybackInput.pointer) {
+      writer.i32(KzField.f13, x);
+      writer.i32(KzField.f14, y);
+      writer.boolean(KzField.f17, true);
+    }
+    if (auto) {
+      writer.boolean(KzField.f7, true);
+    }
+    if (skip) {
+      writer.boolean(KzField.f11, true);
+    }
+    if (requestSnapshot) {
+      writer.boolean(KzField.f15, true);
+      if (movieProgress != null) {
+        writer.list(KzField.playbackMovie, (list) {
+          list.list(0, (item) {
+            item.u32(KzField.f69, movieProgress.serial);
+            item.u32(KzField.audioStartMs, movieProgress.positionMs);
+            item.u32(KzField.f3, movieProgress.loops);
+          });
+        });
+      }
+    }
+    if (requestDrawList && _drawListSupported) {
+      writer.boolean(KzField.f16, true);
+      writer.u32(KzField.f2, KzDrawListCapability.solidRects |
+          KzDrawListCapability.uploadTiles |
+          KzDrawListCapability.affineLayers |
+          KzDrawListCapability.siglusBlend |
+          (transitionPSC
+              ? KzDrawListCapability.transitionPsc | KzDrawListCapability.siglusMask
+              : 0));
+      if (retainedListSig != 0) {
+        writer.u64(KzField.retainedListSig, retainedListSig);
+      }
+    }
+    final reader = await _invoke(KzOp.playbackFrame, writer.takeBytes());
+    final step = _stepOf(reader);
+    final runs = _parseTextRuns(reader);
+    EngineFrameSnapshot? snapshot;
+    reader.each(KzField.playbackSnapshot, (sub) {
+      snapshot = (
+        step: step,
+        text: _parseText(sub),
+        state: _parseState(sub),
+        audio: _parseAudio(sub),
+        runs: runs,
+        movie: null,
+        surfaceMovies: null,
+      );
+    });
+    final list = parseDrawList(reader);
+    EnginePlaybackMovie? movie;
+    reader.each(KzField.playbackMovie, (item) {
+      movie = _parsePlaybackMovie(item);
+    });
+    final surfaceMovies = <EnginePlaybackMovie>[];
+    reader.each(KzField.playbackSurfaceMovies, (item) {
+      surfaceMovies.add(_parsePlaybackMovie(item));
+    });
+    return (
+      step: step,
+      inputAccepted: reader.boolean(KzField.f1),
+      textPresentationPending: reader.boolean(KzField.textPresentationPending),
+      nativeCursorHidden: reader.boolean(KzField.nativeCursorHidden),
+      menuOwnsPointer: reader.boolean(KzField.playbackMenuOwnsPointer),
+      snapshot: snapshot,
+      packet: list == null
+          ? null
+          : KzFramePacket(list: list, textures: parseBakedTextures(reader, 136)),
+      runs: runs,
+      movie: movie,
+      surfaceMovies: snapshot == null ? null : surfaceMovies,
+    );
+  }
 
   Future<EngineStep> choose(int index) async {
     final writer = KzWriter();
@@ -820,14 +570,15 @@ class EngineBridge {
   Future<ComposeResult> compose(Uint8List dst, {int width = 0, int height = 0}) =>
       _composeOn(_main, dst, width, height);
 
-  // compose 专用 isolate 上的合成：把 OpCompose 从逻辑链路上摘下来，点击与取帧
-  // 现在和它真并发（Go 侧 OpCompose 走 composeMu，pointer/advance/run 走 mu）。
+  // compose 专用 isolate 上的合成：把 OpCompose 从逻辑链路上摘下来。注意并不真并发：
+  // Go 侧自 1.0.4 回退后 dispatchCompose 以 composeMu → mu 整段持逻辑锁，与
+  // pointer/advance/run 串行（Dart 侧另有 _composeFlight 单飞）。
   // 两条通道发的是同一个 OpCompose，只是"从哪条通道发"不同。
   Future<ComposeResult> composeIsolate(Uint8List dst, {int width = 0, int height = 0}) async {
     final channel = _compose;
     if (channel == null || channel.dead) {
       // 第二个 worker 起来失败、或它在运行中崩了：回退主 worker，画面不冻结，
-      // 代价只是这一帧的合成重新和逻辑 RPC 串行。
+      // 代价只是这一帧的合成重新走主通道排队（Go 侧本就与逻辑 op 串行）。
       return compose(dst, width: width, height: height);
     }
     try {
@@ -847,10 +598,28 @@ class EngineBridge {
   // 回包里的 f104 是这一帧要画的文字：位置只对刚合成出的位图有效，所以必须和 dirty
   // 一起回来，宿主拿到就能直接画，不必再排一次 RPC。
   Future<ComposeResult> _composeOn(
-      _WorkerChannel channel, Uint8List dst, int width, int height) async {
-    // Go 侧契约：dirty=false 时完全不写缓冲区。因此持久缓冲不需要清零/回拷，
-    // 只在分辨率变化时重新分配，消除每帧 calloc/free 3.69MB 造成的 GC 抖动。
-    if (_composeBuf == null || _composeBufSize != dst.length) {
+      EngineRpcChannel channel, Uint8List dst, int width, int height) async {
+    return _parseComposeResult(
+        await _invokeWithPixels(channel, KzOp.compose, dst, width, height));
+  }
+
+  Future<KzReader> _invokeWithPixels(
+      EngineRpcChannel channel, int op, Uint8List dst, int width, int height) async {
+    if (_closed) {
+      throw const KzEngineException('engine bridge is closed');
+    }
+    // A second caller can arrive while the first owns the native destination.
+    // Wait for its response before resizing or reusing the shared buffer.
+    while (_composeFlight != null) {
+      try {
+        await _composeFlight!.reply;
+      } catch (_) {}
+      if (_closed) {
+        throw const KzEngineException('engine bridge is closed');
+      }
+    }
+    final direct = _nativeComposePixels[dst];
+    if (direct == null && (_composeBuf == null || _composeBufSize != dst.length)) {
       final old = _composeBuf;
       _composeBuf = null;
       _composeBufSize = 0;
@@ -860,39 +629,45 @@ class EngineBridge {
       _composeBuf = calloc<Uint8>(dst.length);
       _composeBufSize = dst.length;
     }
-    final buffer = _composeBuf!;
+    final buffer = direct ?? _composeBuf!;
     final writer = KzWriter();
+    if (frameDriven || op == KzOp.run && rasterFramesSupported) {
+      // KRKR returns the new canvas dimensions without scaling into an old
+      // destination that the presenter would discard anyway.
+      writer.boolean(KzField.f1, true);
+    }
     writer.u64(KzField.f15, buffer.address);
     writer.u32(KzField.f16, dst.length);
     // 本次缓冲的几何：krkr 的启动选项窗口是 480x280，选完分辨率后画布会变成
     // 1920x1080。引擎按这里给出的尺寸写满缓冲区，并回包当前画布尺寸。
     writer.u32(KzField.surfaceWidth, width);
     writer.u32(KzField.surfaceHeight, height);
-    final flight = channel.invoke(KzOp.compose, writer.takeBytes());
+    final flight = channel.invoke(op, writer.takeBytes());
     // 登记在飞请求：dispose 要等它结束才能安全释放缓冲（缓冲地址已经交给 Go 侧写入）。
-    _composeFlight = flight;
-    try {
-      final reader = await flight;
-      final dirty = reader.boolean(KzField.f17);
-      if (dirty) {
+    final finished = flight.then((reader) {
+      if (direct == null && reader.boolean(KzField.f17) &&
+          (op == KzOp.compose || reader.has(KzField.canvasWidth))) {
         // 回包到达即代表 Go 侧已经写完这块缓冲（invoke 是同步 FFI），
         // 这里在主 isolate 上一次 memcpy 把它搬进调用方的 Uint8List。
         dst.setAll(0, buffer.asTypedList(dst.length));
       }
-      // f104 与 dirty 无关：原生侧每次合成都会重新排版并返回，dirty 只描述位图。
-      // 旧库不写这个字段时 _parseTextRuns 得到空列表（宿主不叠文字，退化成整帧位图）。
-      final canvasWidth = reader.u32(KzField.canvasWidth);
-      final canvasHeight = reader.u32(KzField.canvasHeight);
-      return (
-        dirty: dirty,
-        runs: _parseTextRuns(reader),
-        width: canvasWidth,
-        height: canvasHeight,
-      );
+      return reader;
+    });
+    // Keep the finalizer-owned view live even if closing the player clears its ring.
+    _composeFlight = (reply: finished, pixels: dst);
+    try {
+      return await finished;
     } finally {
       _composeFlight = null;
     }
   }
+
+  static ComposeResult _parseComposeResult(KzReader reader) => (
+        dirty: reader.boolean(KzField.f17),
+        runs: _parseTextRuns(reader),
+        width: reader.u32(KzField.canvasWidth),
+        height: reader.u32(KzField.canvasHeight),
+      );
 
   Future<List<EngineScene>> scenes() async {
     final reader = await _invoke(KzOp.scenes, Uint8List(0));
@@ -927,18 +702,58 @@ class EngineBridge {
     return out;
   }
 
-  Future<bool> save(int slot, String title) async {
+  Future<bool> save(
+    int slot,
+    String title, {
+    List<EngineAudioPosition> audio = const [],
+    EngineMovieProgress? movie,
+  }) async {
     final writer = KzWriter();
     writer.u32(KzField.f11, slot);
     writer.str(KzField.f24, title);
+    if (audio.isNotEmpty) {
+      writer.list(KzField.saveAudioPositions, (list) {
+        for (final position in audio) {
+          list.list(0, (item) {
+            item.u32(KzField.f3, position.channel);
+            item.u32(KzField.audioSerial, position.serial);
+            item.u32(KzField.audioStartMs, position.positionMs);
+          });
+        }
+      });
+    }
+    if (movie != null) {
+      writer.list(KzField.playbackMovie, (list) {
+        list.list(0, (item) {
+          item.u32(KzField.f69, movie.serial);
+          item.u32(KzField.f3, movie.loops);
+          item.u32(KzField.audioStartMs, movie.positionMs);
+        });
+      });
+    }
     final reader = await _invoke(KzOp.save, writer.takeBytes());
     return reader.boolean(KzField.f1);
   }
 
-  Future<EngineStep> load(int slot) async {
+  Future<EngineStep> load(int slot) async => (await loadWithMedia(slot)).step;
+
+  Future<({
+    EngineStep step,
+    EnginePlaybackMovie? movie,
+    List<EnginePlaybackMovie> surfaceMovies,
+  })> loadWithMedia(int slot) async {
     final writer = KzWriter();
     writer.u32(KzField.f11, slot);
-    return _stepOf(await _invoke(KzOp.load, writer.takeBytes()));
+    final reader = await _invoke(KzOp.load, writer.takeBytes());
+    EnginePlaybackMovie? movie;
+    reader.each(KzField.playbackMovie, (item) {
+      movie = _parsePlaybackMovie(item);
+    });
+    final surfaceMovies = <EnginePlaybackMovie>[];
+    reader.each(KzField.playbackSurfaceMovies, (item) {
+      surfaceMovies.add(_parsePlaybackMovie(item));
+    });
+    return (step: _stepOf(reader), movie: movie, surfaceMovies: surfaceMovies);
   }
 
   Future<int> assetSize(String path) async {
@@ -965,6 +780,83 @@ class EngineBridge {
     }
   }
 
+  /// 取 GPU 合成清单 + 变化纹理 + 文字覆盖层。
+  ///
+  /// 返回 null 表示引擎不支持清单路径（旧库或非 yuris 品牌）——调用方应
+  /// 永久退回 [compose]，不要每帧重试（每次重试都是一次空 RPC）。
+  ///
+  /// 为什么清单与文字同批返回：文字坐标只对刚投影的这一帧有效，分两次
+  /// 通知会让画面与文字错开一拍（与位图路径的 runs 同批发布同理）。
+  /// 按需取一张纹理的像素（零拷贝：Go 直接写进本方法分配的 C 缓冲）。
+  ///
+  /// 返回 null 表示该纹理还没烘焙好（下一帧重试）。
+  /// 为什么单独一次 RPC：首帧需要十几张纹理（11.9MB），一次性塞进清单响应
+  /// 会让跨 isolate 拷贝十几 MB 并卡住 UI 线程 —— 实测那正是"进游戏一直
+  /// 黑屏"的成因之一（纹理没到、宿主逐帧跳过所有层）。
+  /// [consume] 在缓冲释放前完成上传；传入的视图不得保留在回调外。
+  Future<T?> withBakedTexture<T>(
+    int texId,
+    int needBytes,
+    Future<T?> Function(KzBakedTex) consume,
+  ) async {
+    if (texId == 0 || needBytes <= 0) {
+      return null;
+    }
+    final buffer = calloc<Uint8>(needBytes);
+    try {
+      final writer = KzWriter();
+      writer.u32(KzField.f20, texId);
+      writer.u64(KzField.f15, buffer.address);
+      writer.u32(KzField.f16, needBytes);
+      final reader = await _invoke(KzOp.bakeTexture, writer.takeBytes());
+      final written = reader.u32(KzField.f25);
+      if (written <= 0 || written > needBytes) {
+        return null;
+      }
+      final w = reader.u32(KzField.f26);
+      final h = reader.u32(KzField.f27);
+      final rev = reader.u32(KzField.f28);
+      // Go 的同步写入已完成。让解码器直接读 C 缓冲，避免先拷进 Dart 堆。
+      return await consume(KzBakedTex(
+        texId: texId,
+        width: w,
+        height: h,
+        bgra: buffer.asTypedList(written),
+        rev: rev,
+      ));
+    } finally {
+      calloc.free(buffer);
+    }
+  }
+
+  Future<KzFramePacket?> drawList({bool transitionPSC = false}) async {
+    // Request f1 is a draw-list capability bitset. Zero/absent preserves the
+    // old bitmap path for host renderers that cannot sample raw masks.
+    final request = KzWriter();
+    request.u32(KzField.f1, KzDrawListCapability.affineLayers |
+          KzDrawListCapability.solidRects |
+          KzDrawListCapability.siglusBlend |
+        (transitionPSC
+            ? KzDrawListCapability.transitionPsc | KzDrawListCapability.siglusMask
+            : 0));
+    final reader = await _invoke(KzOp.drawList, request.takeBytes());
+    final list = parseDrawList(reader);
+    if (list == null) {
+      // 引擎完全不支持清单（旧库/非 yuris）：永久关闭这条路径。
+      _drawListSupported = false;
+      return null;
+    }
+    if (!list.usable) {
+      // 有清单但本帧内容表达不了（MID 掩码等）：本帧退回位图，但不关闭
+      // 能力——下一帧可能就能用清单渲染了。
+      return KzFramePacket(list: list);
+    }
+    final baked = parseBakedTextures(reader, 136);
+    // 文字与清单同批：runs 属于刚投影的这一帧，调用方据此设置本帧文字层。
+    _lastRunsFromDrawList = _parseTextRuns(reader);
+    return KzFramePacket(list: list, textures: baked);
+  }
+
   Future<List<AudioEvent>> audio() async =>
       _parseAudio(await _invoke(KzOp.audio, Uint8List(0)));
 
@@ -973,15 +865,95 @@ class EngineBridge {
 
   Future<List<EngineChoice>> choices() async {
     final reader = await _invoke(KzOp.choices, Uint8List(0));
+    return _parseChoices(reader);
+  }
+
+  static List<EngineChoice> _parseChoices(KzReader reader) {
     final out = <EngineChoice>[];
     reader.each(KzField.f33, (sub) {
-      out.add((name: sub.str(KzField.f20), value: sub.i32(KzField.f34)));
+      out.add((
+        name: sub.str(KzField.f20),
+        value: sub.i32(KzField.f34),
+        disabled: sub.boolean(KzField.choiceDisabled),
+      ));
     });
     return out;
   }
 
+  /// Parser entry points exposed for wire-shape tests (no isolate needed).
+  static List<AudioEvent> parseAudioEvents(KzReader reader) =>
+      _parseAudio(reader);
+  static List<EngineChoice> parseChoices(KzReader reader) =>
+      _parseChoices(reader);
+  static TextRunSnapshot parseTextRuns(KzReader reader) =>
+      _parseTextRuns(reader);
+  static EnginePlaybackMovie parsePlaybackMovie(KzReader reader) =>
+      _parsePlaybackMovie(reader);
+
   Future<EngineState> state() async =>
       _parseState(await _invoke(KzOp.state, Uint8List(0)));
+
+  EngineFrameSnapshot _parseFrameSnapshot(KzReader reader) {
+    EnginePlaybackMovie? movie;
+    reader.each(KzField.playbackMovie, (item) {
+      movie = _parsePlaybackMovie(item);
+    });
+    final surfaces = <EnginePlaybackMovie>[];
+    reader.each(KzField.playbackSurfaceMovies, (item) {
+      surfaces.add(_parsePlaybackMovie(item));
+    });
+    return (
+      step: _stepOf(reader),
+      text: _parseText(reader),
+      state: _parseState(reader),
+      audio: _parseAudio(reader),
+      runs: _parseTextRuns(reader),
+      movie: movie,
+      surfaceMovies: reader.has(KzField.playbackSurfaceMovies) ? surfaces : null,
+    );
+  }
+
+  /// Advances the raster runtime once and returns state, audio and optionally the latest
+  /// pixels. A busy Flutter decoder can omit the destination and keep ticking.
+  Future<RasterTickResult> runRasterFrame({
+    Uint8List? pixels,
+    int width = 0,
+    int height = 0,
+    int? textureToken,
+  }) async {
+    final writer = KzWriter()..boolean(KzField.f1, true);
+    if (textureToken != null) writer.u64(KzField.krkrTextureToken, textureToken);
+    final reader = pixels != null
+        ? await _invokeWithPixels(_main, KzOp.run, pixels, width, height)
+        : await _invoke(KzOp.run, writer.takeBytes());
+    if (!reader.has(KzField.f17)) {
+      return (snapshot: await frame(), framePending: true, bitmap: null, texture: null);
+    }
+    final wroteBitmap = pixels != null && reader.has(KzField.canvasWidth);
+    return (
+      snapshot: _parseFrameSnapshot(reader),
+      framePending: !wroteBitmap && reader.boolean(KzField.f17),
+      bitmap: wroteBitmap ? _parseComposeResult(reader) : null,
+      texture: textureToken == null ? null : _parseKrkrTexture(reader),
+    );
+  }
+
+  /// Presents the current engine snapshot without advancing the script.
+  Future<KrkrTextureResult> presentKrkrTexture(int token) async {
+    final writer = KzWriter()..u64(KzField.krkrTextureToken, token);
+    return _parseKrkrTexture(await _invoke(KzOp.compose, writer.takeBytes()));
+  }
+
+  static KrkrTextureResult _parseKrkrTexture(KzReader reader) {
+    final status = reader.u32(KzField.krkrTextureStatus);
+    return (
+      status: status < KrkrTextureStatus.values.length
+          ? KrkrTextureStatus.values[status]
+          : KrkrTextureStatus.unavailable,
+      width: reader.u32(KzField.canvasWidth),
+      height: reader.u32(KzField.canvasHeight),
+    );
+  }
 
   // 一次 RPC 取齐 step/text/state/audio：走点击路径的 _sync 原先要 4~6 次 isolate 往返，
   // 每次都排在同一把引擎锁后面，这是"点击后文字上屏慢"的直接来源。
@@ -993,13 +965,7 @@ class EngineBridge {
     if (_frameSupported) {
       try {
         final reader = await _invoke(KzOp.frame, Uint8List(0));
-        return (
-          step: _stepOf(reader),
-          text: _parseText(reader),
-          state: _parseState(reader),
-          audio: _parseAudio(reader),
-          runs: _parseTextRuns(reader),
-        );
+        return _parseFrameSnapshot(reader);
       } on KzEngineException catch (error) {
         if (error.status != KzStatus.badRequest) {
           rethrow;
@@ -1015,6 +981,8 @@ class EngineBridge {
       state: _parseState(await _invoke(KzOp.state, Uint8List(0))),
       audio: _parseAudio(await _invoke(KzOp.audio, Uint8List(0))),
       runs: const <TextRun>[],
+      movie: null,
+      surfaceMovies: null,
     );
   }
 
@@ -1083,10 +1051,51 @@ class EngineBridge {
     return reader.boolean(KzField.f1);
   }
 
+  /// 读取引擎自绘输入框的完整快照（Op 43）。
+  ///
+  /// 引擎在 StepAwaitName 时已经知道输入框的标题、提示、已有文本、字符上限和
+  /// 按钮矩形。宿主只用这份快照驱动 IME 覆盖层：把 edit 预填进去、按 maxLength
+  /// 限制输入，并把按钮矩形交给指针命中。没有这个调用时，Dart 只能从扁平 State
+  /// 字段重建输入框，预填值会丢失。
+  Future<EnginePromptDialog> promptDialog() async {
+    final reader = await _invoke(KzOp.promptDialog, Uint8List(0));
+    final buttons = <EnginePromptButton>[];
+    reader.each(KzField.promptButtons, (button) {
+      buttons.add((
+        id: button.str(KzField.promptButtonId),
+        label: button.str(KzField.promptButtonLabel),
+        code: button.u32(KzField.f3),
+        x: button.i32(KzField.f13),
+        y: button.i32(KzField.f14),
+        width: button.i32(KzField.promptButtonWidth),
+        height: button.i32(KzField.promptButtonHeight),
+      ));
+    });
+    return (
+      active: reader.boolean(KzField.f1),
+      serial: reader.u32(KzField.f3),
+      yesNo: reader.boolean(KzField.f2),
+      title: reader.str(KzField.promptTitle),
+      prompt: reader.str(KzField.promptMessage),
+      edit: reader.str(KzField.promptEdit),
+      maxLength: reader.u32(KzField.promptMaxLength),
+      defaultButton: reader.u32(KzField.promptDefaultButton),
+      buttons: buttons,
+    );
+  }
+
   Future<bool> setPromptText(String value) async {
     final writer = KzWriter();
     writer.str(KzField.f1, value);
     final reader = await _invoke(KzOp.promptText, writer.takeBytes());
+    return reader.boolean(KzField.f1);
+  }
+
+  Future<bool> submitPromptButton(int serial, int code) async {
+    final writer = KzWriter();
+    writer.u32(KzField.f3, serial);
+    writer.u32(KzField.f11, code);
+    final reader = await _invoke(KzOp.promptButton, writer.takeBytes());
     return reader.boolean(KzField.f1);
   }
 
@@ -1101,11 +1110,15 @@ class EngineBridge {
     required String file,
     required bool voice,
     required int channel,
+    int serial = 0,
   }) async {
     final writer = KzWriter();
     writer.str(KzField.f1, file);
     writer.boolean(KzField.f2, voice);
     writer.u32(KzField.f3, channel);
+    if (serial != 0) {
+      writer.u32(KzField.audioSerial, serial);
+    }
     final reader = await _invoke(KzOp.audioDone, writer.takeBytes());
     return reader.boolean(KzField.f1);
   }
@@ -1154,6 +1167,7 @@ class EngineBridge {
         alignment: sub.u32(KzField.f83),
         defaultColor: sub.u32(KzField.f84),
         selectColor: sub.u32(KzField.f85),
+        disabled: sub.boolean(KzField.choiceDisabled),
       ));
     });
     return out;
@@ -1266,9 +1280,62 @@ class EngineBridge {
     );
   }
 
+  static EnginePlaybackMovie _parsePlaybackMovie(KzReader item) => (
+        path: item.str(KzField.f68),
+        serial: item.u32(KzField.f69),
+        startMs: item.u32(KzField.audioStartMs),
+        gain: item.f64(KzField.movieAudioGain),
+        paused: item.boolean(KzField.f1),
+        loop: item.boolean(KzField.f2),
+        x: item.i32(KzField.movieX),
+        y: item.i32(KzField.movieY),
+        w: item.i32(KzField.movieW),
+        h: item.i32(KzField.movieH),
+        // Only written when true; absent reads false (see MovieLayer for the
+        // legacy-movie fallback that keeps the old skip button).
+        keySkip: item.boolean(KzField.movieKeySkip),
+        picH: item.i32(KzField.moviePicH),
+        codedH: item.i32(KzField.movieCodedH),
+      );
+
+  Future<bool> submitMoviePixels({
+    required int serial,
+    required int positionMs,
+    required int loops,
+    required int width,
+    required int height,
+    required Uint8List rgba,
+  }) async {
+    final pixels = malloc<Uint8>(rgba.length);
+    try {
+      pixels.asTypedList(rgba.length).setAll(0, rgba);
+      final writer = KzWriter();
+      writer.u32(KzField.f69, serial);
+      writer.u32(KzField.audioStartMs, positionMs);
+      writer.u32(KzField.f11, loops);
+      writer.u32(KzField.f2, width);
+      writer.u32(KzField.f3, height);
+      writer.u64(KzField.f15, pixels.address);
+      writer.u32(KzField.f16, rgba.length);
+      final result = await _invoke(KzOp.moviePixels, writer.takeBytes());
+      return result.boolean(KzField.f1);
+    } finally {
+      malloc.free(pixels);
+    }
+  }
+
   /// 影片播完（或被跳过）后通知引擎继续脚本。
-  Future<EngineStep> movieDone() async =>
-      _stepOf(await _invoke(KzOp.movieDone, Uint8List(0)));
+  Future<EngineStep> movieDone({int serial = 0}) async {
+    final writer = KzWriter();
+    if (serial != 0) {
+      writer.u32(KzField.f69, serial);
+    }
+    return _stepOf(await _invoke(KzOp.movieDone, writer.takeBytes()));
+  }
+
+  Future<void> checkpoint() async {
+    await _invoke(KzOp.checkpoint, Uint8List(0));
+  }
 
   Future<bool> setOption(int key, bool value) async {
     final writer = KzWriter();
@@ -1282,6 +1349,18 @@ class EngineBridge {
     final writer = KzWriter();
     writer.u32(KzField.f58, code);
     return _stepOf(await _invoke(KzOp.key, writer.takeBytes()));
+  }
+
+  /// 引擎自绘面板指令（1=打开历史，2=关闭面板，3=系统返回分层导航）。
+  /// 未实现该能力的引擎收到空响应：consumed 默认 true、step 默认 continue。
+  Future<({bool consumed, EngineStep step})> panelCommand(int action) async {
+    final writer = KzWriter();
+    writer.u32(KzField.f57, action);
+    final reader = await _invoke(KzOp.panelCommand, writer.takeBytes());
+    return (
+      consumed: reader.has(KzField.f1) ? reader.boolean(KzField.f1) : true,
+      step: _stepOf(reader),
+    );
   }
 
   Future<EngineStep> wheel(int delta) async {

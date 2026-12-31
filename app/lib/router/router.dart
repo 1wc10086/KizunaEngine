@@ -7,16 +7,19 @@ import '../features/about/view/about_screen.dart';
 import '../features/library/view/library_screen.dart';
 import '../features/player/player_screen.dart';
 import '../features/settings/view/appearance/appearance_screen.dart';
+import '../features/settings/view/appearance/palette_screen.dart';
+import '../features/shortcut/view/create_shortcut_screen.dart';
+import '../features/statistics/view/usage_statistics_screen.dart';
+import '../features/settings/view/game/frame_rate_screen.dart';
 import '../features/settings/view/game/game_settings_screen.dart';
+import '../features/settings/view/game/game_directories_screen.dart';
 import '../features/settings/view/language/language_screen.dart';
 import '../features/settings/view/settings_screen.dart';
 import '../features/shell/view/home_shell.dart';
 import '../features/shell/view/widgets/tab_swipe_container.dart';
-import '../features/tools/view/file_process_page.dart';
 import '../features/tools/view/tools_screen.dart';
-import '../features/translation/view/config_page.dart';
-import '../features/translation/view/dashboard_page.dart';
-import '../features/translation/view/presets_page.dart';
+import '../features/tools/view/cd_unpack_screen.dart';
+import '../features/translation/view/translation_screen.dart';
 
 /// 路由表。
 ///
@@ -76,33 +79,17 @@ final routerProvider = Provider<GoRouter>((ref) {
         ],
       ),
       GoRoute(
+        path: '/cd-unpack',
+        pageBuilder: (context, state) => MaterialPage<void>(
+          key: state.pageKey,
+          child: const CdUnpackScreen(),
+        ),
+      ),
+      GoRoute(
         path: '/translation',
         pageBuilder: (context, state) => MaterialPage<void>(
           key: state.pageKey,
-          child: const TranslationDashboardPage(),
-        ),
-        routes: <RouteBase>[
-          GoRoute(
-            path: 'config',
-            pageBuilder: (context, state) => MaterialPage<void>(
-              key: state.pageKey,
-              child: const TranslationConfigPage(),
-            ),
-          ),
-          GoRoute(
-            path: 'presets',
-            pageBuilder: (context, state) => MaterialPage<void>(
-              key: state.pageKey,
-              child: const TranslationPresetsPage(),
-            ),
-          ),
-        ],
-      ),
-      GoRoute(
-        path: '/file-process',
-        pageBuilder: (context, state) => MaterialPage<void>(
-          key: state.pageKey,
-          child: const FileProcessPage(),
+          child: const TranslationScreen(),
         ),
       ),
       GoRoute(
@@ -120,6 +107,20 @@ final routerProvider = Provider<GoRouter>((ref) {
         ),
       ),
       GoRoute(
+        path: '/game-directories',
+        pageBuilder: (context, state) => MaterialPage<void>(
+          key: state.pageKey,
+          child: const GameDirectoriesScreen(),
+        ),
+      ),
+      GoRoute(
+        path: '/frame-rate',
+        pageBuilder: (context, state) => MaterialPage<void>(
+          key: state.pageKey,
+          child: const FrameRateScreen(),
+        ),
+      ),
+      GoRoute(
         path: '/language',
         pageBuilder: (context, state) => MaterialPage<void>(
           key: state.pageKey,
@@ -131,6 +132,27 @@ final routerProvider = Provider<GoRouter>((ref) {
         pageBuilder: (context, state) => MaterialPage<void>(
           key: state.pageKey,
           child: const AboutScreen(),
+        ),
+      ),
+      GoRoute(
+        path: '/create-shortcut',
+        pageBuilder: (context, state) => MaterialPage<void>(
+          key: state.pageKey,
+          child: const CreateShortcutScreen(),
+        ),
+      ),
+      GoRoute(
+        path: '/usage-statistics',
+        pageBuilder: (context, state) => MaterialPage<void>(
+          key: state.pageKey,
+          child: const UsageStatisticsScreen(),
+        ),
+      ),
+      GoRoute(
+        path: '/appearance/palette',
+        pageBuilder: (context, state) => MaterialPage<void>(
+          key: state.pageKey,
+          child: const PaletteScreen(),
         ),
       ),
       GoRoute(

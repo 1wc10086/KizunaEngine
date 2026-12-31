@@ -45,11 +45,8 @@ KizunaEngine 使用Flutter渲染运行各种视觉小说引擎。
 - `app`
  壳
 
-- `engine`
+- `enginego`
  运行核心
-
-- `kernel`
- 引擎核心
  
 </details>
 
@@ -57,22 +54,71 @@ KizunaEngine 使用Flutter渲染运行各种视觉小说引擎。
 <summary>引擎支持列表</summary>
 
 - `Bishop`
- aka Bishop
+ aka Bishop -Support all works
 
 - `Overdose`
- aka Emon
+ aka Emon -Support all works
 
 - `Moon`
- aka Over-Dose-Moon
+ aka Over-Dose-Moon -Support all works
  
 - `Kirikiroid`
  aka Kirikiri
 
 - `Blackpackage`
- aka Ffa
+ aka Ffa -Support all works
  
 - `Tmr-Hiro`
- aka Lune
+ aka Lune -Support all works
+ 
+- `Avg32`
+ aka Avg32
+ 
+- `Cmvs`
+ aka Cmvs
+ 
+- `Dxlib`
+ aka Dxlib -Support all works
+ 
+- `Fvp`
+ aka Fvp
+ 
+- `Kaguya`
+ aka Kaguya -Support all works
+ 
+- `Marble`
+ aka Marble
+ 
+- `Minori`
+ aka Minori
+ 
+- `Onscripter`
+ aka NScripter
+ 
+- `Real-live`
+ aka Reallive
+ 
+- `Shiina-Rio`
+ aka ShiinaRio
+ 
+- `Siglus`
+ aka Siglus
+ 
+- `Softpal`
+ aka Softpal
+ 
+- `SystemNNN`
+ aka SystemNNN
+ 
+- `UK2`
+ aka UK2
+ 
+- `XSystem35`
+ aka XSystem35
+ 
+- `YU-RIS`
+ aka Yuris
+
  
 </details>
 
@@ -90,4 +136,3 @@ KizunaEngine 使用Flutter渲染运行各种视觉小说引擎。
 本项目遵循 [AGPL v3.0](https://github.com/1wc10086/KizunaEngine/blob/main/LICENSE) 协议，使用者必须严格遵守该协议的相关条款。
 
 本项目不为因使用本项目代码或程序而产生的任何问题负责。
-

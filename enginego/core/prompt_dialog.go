@@ -13,6 +13,7 @@ package core
 type PromptDialog struct {
 	// Active 是否当前有挂起的 prompt（GetYesNoMessage / GetStringMessage 二选一）。
 	Active bool
+	Serial uint32 // Nonzero for a host-drawn dialog with an explicit response.
 	// YesNo 是询问（是/否）还是文字输入；与 PendingPromptIsYesNo 对应。
 	YesNo bool
 	// Title 是原脚本给出的标题（"ゲームの保存" 等）；空表示不需要标题行。
@@ -22,9 +23,12 @@ type PromptDialog struct {
 	// Edit 已输入但尚未提交的文字（通过 OpPromptText 同步，运行时由 IME 写入）。
 	// confirm 后为空表示沿用引擎的缺省（投稿文本为空时用主人公名等兜底）。
 	Edit string
-	// MaxLength 是可输入文字上限：GetStringMessage в EDIT 上限（无上限时为 0）。
-	// GetStringMessage 有 6 步数限制（我们用 Encourage）；一旦输入超长，超出部分截断。
+	// MaxLength is the engine's DIALOG[INPUTLIMIT] character limit (0 = unlimited).
 	MaxLength int
+	// DefaultButton 是 DEFBUTTON 的 1 基按钮序号；0 表示未指定。
+	DefaultButton int
+	// Icon 是 DIALOG[ICON]：0 无、1 信息、2 问题、3 警告、4 错误。
+	Icon int
 	// Buttons 是可点按钮（确认/取消等）；坐标是引擎游戏屏幕坐标。
 	Buttons []PromptButton
 }
@@ -32,6 +36,9 @@ type PromptDialog struct {
 type PromptButton struct {
 	// ID 是按钮逻辑标识：yes/no/confirm/cancel，由宿主直接提交。
 	ID string
+	// Label carries an engine-owned menu action; stock buttons use ID for l10n.
+	Label string
+	Code uint32 // Engine result for a host-drawn button.
 	X  int32
 	Y  int32
 	W  int32
@@ -55,4 +62,9 @@ type PromptDialogExposer interface {
 // 引擎在下一帧把该文字画进输入框，避免 Flutter 叠自己的预览文字。
 type PromptTextSetter interface {
 	SetPromptText(text string)
+}
+
+// PromptButtonReceiver handles a response tied to a specific dialog instance.
+type PromptButtonReceiver interface {
+	SubmitPromptButton(serial, code uint32) bool
 }

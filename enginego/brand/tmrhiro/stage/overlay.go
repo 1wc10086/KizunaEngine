@@ -97,7 +97,7 @@ func (s *Stage) Snapshot() *grd.Image {
 	}
 	cp := make([]byte, len(s.canvas.Buffer))
 	copy(cp, s.canvas.Buffer)
-	return &grd.Image{Width: FrameWidth, Height: FrameHeight, CanvasW: FrameWidth, CanvasH: FrameHeight, Pixels: cp}
+	return &grd.Image{Width: s.width, Height: s.height, CanvasW: s.width, CanvasH: s.height, Pixels: cp}
 }
 
 // invertBlit 是 InvertImage 的实现。
@@ -192,7 +192,7 @@ func minIntG(a, b int) int {
 // 背景，界面全部丢失。3.7MB 的额外拷贝只在有界面层时发生一次，
 // 与"整帧重新合成"相比可以忽略。
 func (s *Stage) BlitTo(dst []byte) bool {
-	if s == nil || len(dst) < FrameWidth*FrameHeight*4 {
+	if s == nil || len(dst) < s.width*s.height*4 {
 		return false
 	}
 	copy(dst, s.canvas.Buffer)

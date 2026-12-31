@@ -253,6 +253,19 @@ func parseSlotBoard(ini *Ini, section string, pageMax, slotMax int) SlotBoard {
 		board.PageW = atoiField(page[4])
 		board.PageH = atoiField(page[5])
 	}
+	// SAVE_PAGE_POS = 318,72,0,270,60,27,10,10,1,66,…：
+	// 第 7、8 个字段是“每行几个页签 / 共几个页签”，第 10 个是页签步进（66）。
+	// 早期只读第 10 个，页签数退回 PageMax；本作两者恰好都是 10，但步进 66
+	// 与格子宽 60 不同——按 60 排会让第 5 个以后的页签逐页右移 6px，
+	// 与底图上的分隔线错位。
+	if len(page) >= 10 {
+		if perRow := atoiField(page[6]); perRow > 0 {
+			board.PagePerRow = perRow
+		}
+		if count := atoiField(page[7]); count > 0 {
+			board.PageMax = count
+		}
+	}
 	if len(page) >= 10 {
 		board.PageStepX = atoiField(page[9])
 	}
@@ -367,10 +380,21 @@ func parseSystemScreen(ini *Ini) SystemScreen {
 		if part.RowStepY <= 0 {
 			part.RowStepY = part.H
 		}
-		// 屏幕步进为 0 表示"只占一格"（SW_ONE、默认按钮之类），
-		// 按单元宽排不会错；图集步进缺省同值。
-		if part.ColStep == 0 {
-			part.ColStep = part.W
+		// 屏幕步进为 0 是原版的“竖排”写法：S_PAGE 的 5 个页签
+		// `…,5,5,1,0,30,144,…` —— 字段 12（屏幕横向步进）=0、字段 13 = 30
+		// （纵向行距）、字段 14 = 144（图集横向步进）。原版把图集里的 5 个
+		// 横排格子逐个贴到竖排的 5 行上。
+		//
+		// 以前这里把 0 补成单元宽，五个页签被排成一行、压进同一条文字里；
+		// 而字段 13 只有竖排控件才当行距用（横排控件的行距在字段 17）。
+		if part.ColStep == 0 && part.Total > 1 {
+			part.PerRow = 1
+			part.Rows = part.Total
+			if len(fields) > 13 {
+				if v := atoiField(fields[13]); v > 0 {
+					part.RowStepY = v
+				}
+			}
 		}
 		if part.SrcStep == 0 {
 			part.SrcStep = part.ColStep
@@ -406,8 +430,13 @@ func parseSystemScreen(ini *Ini) SystemScreen {
 // parseViewScreen 解析 [VIEW]。
 func parseViewScreen(ini *Ini) ViewScreen {
 	v := ViewScreen{}
+	// VIEW_CG_PERCENT=1,1031,86：字段 0 是“右对齐/左对齐”开关，1 = 数字
+	// **右对齐到 1031**（底图上「%」的起点），0 = 从 1031 向右铺。
+	// 底图 cgmodeNN 的「達成率」结束于 1127、「%」从 1233 起，所以
+	// 1031 正好是数字区的右沿——以前当左沿用，数字会跑到「達成率」右侧。
 	percent := splitFields(ini.Get("VIEW", "VIEW_CG_PERCENT"))
 	if len(percent) >= 3 {
+		v.PercentAlign = atoiField(percent[0])
 		v.PercentX = atoiField(percent[1])
 		v.PercentY = atoiField(percent[2])
 	}
@@ -488,24 +517,26 @@ func ParseCharaView(ini *Ini) CharaView {
 func parseCharaView(ini *Ini) CharaView {
 	view := CharaView{FontSize: ini.Int("CHARAVIEW", "FontSize", 14)}
 	view.Characters = splitList(ini.Get("CHARAVIEW", "CharaName"))
-	// CharaStat=6,1008,40,0,30,156,30：项数, x, y, 保留, 格高, 格宽, 步进。
-	// 注意第 5 个字段是"高"、第 6 个是"宽"——原版的竖列表是 156 宽 30 高，
-	// 反过来读会让每一行盖住下面五行（点第 3 行结果命中第 1 行）。
+	// CharaStat=19,1008,40,0,30,156,30：项数, x, y, 保留, 保留, 宽, 高。
+	// 第 6 个字段是宽、第 7 个是高。以前把第 5 个（恒为 0）当高，
+	// FEMALE 的 196x41 行被当成 196x30，箭头裁片与点击高度全错。
 	if stat := splitFields(ini.Get("CHARAVIEW", "CharaStat")); len(stat) >= 7 {
 		view.ListX = atoiField(stat[1])
 		view.ListY = atoiField(stat[2])
-		view.ListH = atoiField(stat[4])
 		view.ListW = atoiField(stat[5])
-		view.ListStep = atoiField(stat[6])
+		view.ListH = atoiField(stat[6])
+		view.ListStep = view.ListH
+		view.CharacterRow = Rect{X: view.ListX, Y: view.ListY, W: view.ListW, H: view.ListH}
 	}
 	if stat := splitFields(ini.Get("CHARAVIEW", "BGStat")); len(stat) >= 3 {
 		view.BGX = atoiField(stat[1])
 		view.BGY = atoiField(stat[2])
 		if len(stat) >= 7 {
-			view.BGH = atoiField(stat[4])
 			view.BGW = atoiField(stat[5])
-			view.BGStep = atoiField(stat[6])
+			view.BGH = atoiField(stat[6])
+			view.BGStep = view.BGH
 		}
+		view.BGRow = Rect{X: view.BGX, Y: view.BGY, W: view.BGW, H: view.BGH}
 	}
 	// [BG] 段：BG01=BG0100_a,コックピット_通常。第一段是 GRD 名、第二段是显示名。
 	// 以前只解析 [CHARAVIEW]，背景列表永远是空的 —— 界面就只剩黑底。
@@ -581,9 +612,33 @@ func parseCharaView(ini *Ini) CharaView {
 			CostumeList: splitList(ini.Get(section, "CharaCostumeList")),
 			Expressions: splitList(ini.Get(section, "CharaExpressionNameP01")),
 			ExprList:    splitList(ini.Get(section, "CharaExpressionListP01")),
+			Poses:       splitList(ini.Get(section, "CharaPoseName")),
+			PoseList:    splitList(ini.Get(section, "CharaPoseList")),
+			Ups:         splitList(ini.Get(section, "CharaUpName")),
+			UpList:      splitList(ini.Get(section, "CharaUpList")),
+			CostumeRow:  listRowRect(ini.Get(section, "CharaCostume")),
+			PoseRow:     listRowRect(ini.Get(section, "CharaPose")),
+			UpRow:       listRowRect(ini.Get(section, "CharaUp")),
+			ExprRow:     listRowRect(ini.Get(section, "CharaExpression")),
 		})
 	}
 	return view
+}
+
+// listRowRect 把 "项数, x, y, 保留, 保留, 宽, 高, ..." 的列表行解析成屏幕矩形。
+//
+// 第 4/5 个字段在很多作品里恒为 0（不是宽高），真正的宽高在最后两列；
+// 只按前 4 个数字读会把行高当成 0，箭头与文字全部错位。
+func listRowRect(value string) Rect {
+	fields := splitFields(value)
+	if len(fields) < 7 {
+		return Rect{}
+	}
+	w, h := atoiField(fields[5]), atoiField(fields[6])
+	if w <= 0 || h <= 0 {
+		return Rect{}
+	}
+	return Rect{X: atoiField(fields[1]), Y: atoiField(fields[2]), W: w, H: h}
 }
 
 // itoaInt 是解析阶段的小工具（避免为了一个数字引入 fmt）。

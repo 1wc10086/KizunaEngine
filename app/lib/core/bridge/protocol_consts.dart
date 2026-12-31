@@ -51,6 +51,46 @@ class KzOp {
   static const int promptDialog = 43;
   // 引擎自绘 prompt 输入框的文字同步（透明 IME 层用）。
   static const int promptText = 44;
+  /// 取 GPU 合成清单（图层/纹理/几何描述，不含整屏像素）。
+  ///
+  /// 与 compose 的分工：compose 返回一张 CPU 合成好的整屏位图（其它品牌与
+  /// "清单不支持"的帧用）；drawList 只给"画什么"，屏幕合成交给 Impeller。
+  /// 旧库不认识这条 op 时返回空响应体，宿主据此永久退回位图路径。
+  static const int drawList = 45;
+
+  /// 取一张纹理的像素（零拷贝写进宿主给的缓冲）。
+  ///
+  /// 请求 f20=texID / f15=dst 指针 / f16=缓冲字节数；
+  /// 响应 f25=written / f26=w / f27=h / f28=rev / f29=未就绪。
+  static const int bakeTexture = 46;
+
+  /// 一次显示采样中的输入、逻辑步、可选状态及绘制清单。
+  static const int playbackFrame = 47;
+  static const int promptButton = 48;
+  static const int moviePixels = 49;
+  static const int checkpoint = 50;
+
+  /// 引擎自绘面板控制（1=打开历史，2=关闭面板，3=系统返回分层导航）。
+  /// 请求 f57=u32 action；响应 f1=bool consumed、f10=EngineStep。
+  static const int panelCommand = 51;
+}
+
+abstract final class KzDrawListCapability {
+  static const int transitionPsc = 1 << 0;
+  static const int solidRects = 1 << 1;
+  static const int uploadTiles = 1 << 2;
+  static const int affineLayers = 1 << 3;
+  static const int siglusMask = 1 << 4;
+  static const int siglusBlend = 1 << 5;
+}
+
+class KzPlaybackInput {
+  static const int none = 0;
+  static const int pointer = 1;
+  static const int key = 2;
+  static const int wheel = 3;
+  static const int advance = 4;
+  static const int releaseAll = 5;
 }
 
 class KzStatus {
@@ -85,6 +125,8 @@ class KzPointer {
   // drag：触屏纵向拖动（引擎坐标）。只滚动当前打开的系统界面（回想/BGV），
   // 绝不能推进对白——宿主靠这一点区分"滑动"与"点击"。
   static const int drag = 6;
+  // Drop a held Siglus pointer after OS cancellation; do not decide.
+  static const int cancelPress = 7;
 }
 
 class KzAudioKind {
@@ -105,6 +147,9 @@ class KzAudioKind {
   // 缓冲区，恢复后从原位继续。只有 krkr 内核会发这两个 kind。
   static const int pause = 10;
   static const int resume = 11;
+  static const int loopMode = 12;
+  // The scalar field carries a signed stereo position for this event alone.
+  static const int pan = 13;
 }
 
 class KzOption {
@@ -115,6 +160,7 @@ class KzOption {
   // 宿主 AUTO 状态：emon 用它维护 SkipModeFlag 的 0x04 位，
   // 让对话框上的 AUTO 图标由原脚本自己显示/隐藏。
   static const int autoMode = 2;
+  static const int closeBacklog = 3;
 }
 
 class KzField {
@@ -222,13 +268,15 @@ class KzField {
   static const int promptButtonId = 98;
   static const int promptButtonWidth = 99;
   static const int promptButtonHeight = 100;
-  // f101：prompt 的标题行（Go 侧目前写的是同一个 Title，保留字段号以免
-  // 客户端与原生端对不上）。
   static const int promptHeading = 101;
+  static const int promptButtonLabel = 102;
+  static const int promptMaxLength = 132;
+  static const int promptDefaultButton = 133;
+  static const int promptIcon = 134;
   static const int f103 = 103;
   // f104..f112：这一帧要画的文字。原生层不再带字体，只给排版结果
   // （正文、基线坐标、字号、配色、对齐），绘制全部由 Flutter 完成。
-  // 列表元素本身是一个子列表，字段号与 enginec 的 field::text_runs 段一致。
+  // 列表元素本身是一个子列表，字段号与 enginekr 的 field::text_runs 段一致。
   static const int textRuns = 104;
   static const int runText = 105;
   static const int runSize = 106;
@@ -245,10 +293,106 @@ class KzField {
   static const int surfaceHeight = 114;
   static const int canvasWidth = 115;
   static const int canvasHeight = 116;
+  // Optional KRKR presentation target, registered by the Android embedder.
+  static const int krkrTextureToken = 180;
+  static const int krkrTextureStatus = 181;
   // f117：影片音轨增益（0..1）。KAG 的 `@movie volume=` 落到引擎 VideoOverlay
   // 的 audioVolume，宿主据此给播放器设音量；缺省 1.0（原引擎默认满音量）。
   static const int movieAudioGain = 117;
-  // f118：这条播放事件要以暂停状态起步。KAG 的 SoundBuffer 先设 paused 再 play()，
+  // f118..f122：**外字图像**（YU-RIS 的 CG 素材直接当字符画）。
+  //
+  // 外字不是系统字体渲染的字形：引擎把脚本里「CG 素材 → SIZE2 → MEIDO 着色
+  // → MERGE2 进对话层」这条链归约成一条"图像字符"，像素来自图片本身
+  // （见 Go 侧 rt/gfx_cgact.go 的 lowerGlyphChain）。因此 Flutter 必须自己
+  // 加载这张图再贴到 (X, Y)。
+  //
+  // runImage = 空串 表示这一段是普通文字（画 runText）；非空则是外字，
+  // runText 为空。runTint 有效位由 runHasTint 区分（0x000000 是合法着色）。
+  static const int runImage = 118;
+  static const int runImageWidth = 119;
+  static const int runImageHeight = 120;
+  static const int runTint = 121;
+  static const int runHasTint = 122;
+  // YU-RIS text style extension; additive so existing generic text field IDs remain stable.
+  static const int runColor2 = 123;
+  static const int runHasColor2 = 124;
+  static const int runGradation = 125;
+  static const int runStrokeColor = 126;
+  static const int runStrokeWidth = 127;
+  static const int runShadowX = 128;
+  static const int runShadowY = 129;
+  static const int runShadowColor = 130;
+  static const int audioStartMs = 131;
+  // f118: this playback event should start paused. KAG's SoundBuffer is paused before play().
   // 先播再暂停会让解码器发出可听见的起手音。
   static const int audioPaused = 118;
+  // f135..f137：YU-RIS 单游戏启动配置（OpOpen 的可选请求字段）。
+  //
+  // 与 enginego/wire/op.go 的 FieldYurisPatch / FieldYurisFontFamily /
+  // FieldYurisInitialFPS 对齐。契约是**加法**的：省略、空串或 u32=0 都表示
+  // "自动/默认"，Go 侧对其它品牌完全不读这三项。宿主只在 brandId == 'yuris'
+  // 时上送，其它品牌的 UI 与 wire 保持原样。
+  static const int yurisPatch = 135;
+  static const int yurisFontFamily = 136;
+  static const int yurisInitialFps = 137;
+  static const int rasterFrames = 189;
+  static const int playbackFrames = 139;
+  static const int retainedListSig = 140;
+  static const int listRetained = 141;
+  static const int playbackSnapshot = 142;
+  static const int textPresentationPending = 143;
+  static const int playbackMenuOwnsPointer = 166;
+  static const int nativeCursorHidden = 164;
+  static const int playbackModes = 165;
+  static const int playbackPauseMs = 144;
+  // Nested text-run field. Empty means the platform's normal fallback face.
+  static const int runFontFamily = 145;
+  static const int playbackMovie = 146;
+  static const int playbackSurfaceMovies = 147;
+  static const int saveAudioPositions = 148;
+  static const int audioSerial = 149;
+  // Audio-event subitems (inside f26 items; absent = legacy whole-file loop,
+  // instant gain, rate 1.0). Mirrors enginego wire FieldAudio* constants.
+  static const int audioLoopStartMs = 150;
+  static const int audioLoopEndMs = 151;
+  static const int audioFadeInMs = 152;
+  static const int audioRate = 153;
+  // Choice subitem (inside f33 items): true means the item is greyed out.
+  static const int choiceDisabled = 35;
+  // Text-run subitems (inside f104 items): Siglus text objects. Rotation is
+  // degrees clockwise around (x, y); alpha only present when the run has one
+  // (absent = opaque); vertical = top-to-bottom, columns right-to-left.
+  static const int runRotation = 146;
+  static const int runAlpha = 147;
+  static const int runVertical = 148;
+  // Text-run subitems (inside f104 items): composite sorter and WIPE band.
+  // Order/layer place the run among draw-list ops; wipeOrder/wipeLayer are the
+  // sorter WIPE partitions on; wipePartition is 0=none, 1=under, 2=target,
+  // 3=over (zero when the engine does not stamp one).
+  static const int runOrder = 149;
+  static const int runLayer = 150;
+  static const int runWipeOrder = 151;
+  static const int runWipeLayer = 152;
+  static const int runWipePartition = 153;
+  // True for a run captured from the pre-wipe scene: the host paints it into
+  // the old-scene pass so the transition crossfades both sides of the text.
+  static const int runWipeOld = 154;
+  // DFS insertion ordinal (1-based, 0 = none) and "before the op at that
+  // ordinal" flag. Draw-list ops carry the same sequence, so text merges by
+  // tree order instead of numeric sorter across sibling subtrees.
+  static const int runSeq = 155;
+  static const int runSeqBefore = 156;
+  static const int runClipWidth = 167;
+  static const int runRevealBands = 168;
+  // Playback-movie subitems (inside f146/f147 items): Siglus global MOV rect
+  // in engine coordinates. W/H absent or <= 0 keeps the legacy fullscreen
+  // layout; keySkip is only written when true (absent reads as false);
+  // picH/codedH only written for OMV when coded height exceeds picture height.
+  static const int movieX = 150;
+  static const int movieY = 151;
+  static const int movieW = 152;
+  static const int movieH = 153;
+  static const int movieKeySkip = 154;
+  static const int moviePicH = 155;
+  static const int movieCodedH = 156;
 }

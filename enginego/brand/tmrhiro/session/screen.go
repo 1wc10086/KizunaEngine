@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"kizuna/enginego/brand/tmrhiro/config"
+	"kizuna/enginego/brand/tmrhiro/grd"
 	"kizuna/enginego/brand/tmrhiro/vm"
 )
 
@@ -71,14 +72,17 @@ func (s *Session) composeScreen() {
 	s.drawScreenItems(screen)
 	// 角色选择（op1/0xb2 + 0x43）：底图、三张立绘卡、卡上的选中高亮。
 	s.drawCharaSelect(screen)
-	// 达成率：原版在右上角画「達成率 NN%」。
-	if screen.Percent >= 0 {
-		s.drawScreenPercent(screen)
-	} else if len(screen.Items) > 0 {
-		// 鉴赏页（CGMODE/HSCMODE/MUSMODE）的底图上写着「達成率 __%」，
-		// 数值不在脚本里，而是全局解锁位算出来的。以前 Percent 恒为 -1，
-		// 于是数字位置永远空着（"达成率什么都不显示"）。
-		s.drawPercentValue(s.galleryPercent())
+	// 达成率：原版**只有 CG GALLERY（cgmodeNN）**的底图上写着
+	// 「達成率 __%」；MEMORY（hsmodeNN）与 MUSIC GALLERY（musmode）的
+	// 底图没有这行字，右侧是「マリア -1-」这类页码，再画数字会叠字。
+	// 所以按底图名判断，而不是“只要有格子就画”。
+	if strings.HasPrefix(strings.ToLower(base), "cgmode") {
+		percent := screen.Percent
+		if percent < 0 {
+			// 数值不在脚本里，由全局解锁位算出来。
+			percent = s.galleryPercent()
+		}
+		s.drawPercentValue(percent)
 	}
 }
 
@@ -108,27 +112,46 @@ func (s *Session) drawCharaSelect(screen *vm.Screen) {
 	if atlas == nil {
 		return
 	}
-	// 图集是 3 列 × N 行，每格宽 = 图宽/3、高 = 图高/8。
-	const cols, rows = 3, 8
-	cellW := atlas.Width / cols
-	cellH := atlas.Height / rows
-	if cellW <= 0 || cellH <= 0 {
-		return
-	}
+	// 图集里每张卡是**四行状态**（常态 / 选中 / 按下 / 已完成），同一列共用
+	// 一个格子尺寸。0x43 给的 w/h 就是格子尺寸（本作 416x619），所以行高
+	// 必须用它算，不能写死——以前固定成 597（那是别的作品的 240x597 卡），
+	// 本作第二行以后的源 Y 会逐行偏移 22px，选中框贴到相邻状态上。
 	for index, button := range screen.Buttons {
 		if button.W <= 0 || button.H <= 0 {
 			continue
 		}
-		col := index % cols
-		// 第 0 行常态；悬停的那张用第 1 行（发亮）。
-		row := 0
+		cellW, cellH := button.W, button.H
+		stateRows := atlas.Height / cellH
+		if stateRows <= 0 {
+			stateRows = 1
+		}
+		// 图集源坐标由脚本给出；缺失时按列号推（三列一组）。
+		srcX := button.SrcX
+		if srcX <= 0 && cellW > 0 && atlas.Width >= cellW*3 {
+			srcX = (index % 3) * cellW
+		}
+		// SrcY 给出的是"这张卡当前的状态行"的起始：MGGW 的角色选择是 0
+		// （常态），戦乙女 的技能树会给 183（3×61，已习得）。悬停时在
+		// 该状态行的下一行取高亮帧，超出图集就保持原样。
+		baseRow := 0
+		if cellH > 0 {
+			baseRow = button.SrcY / cellH
+		}
+		if baseRow >= stateRows {
+			baseRow = stateRows - 1
+		}
+		row := baseRow
 		if index == s.screenHover {
-			row = 1
+			row = baseRow + 1
 		}
-		if row >= rows {
-			row = rows - 1
+		if row >= stateRows {
+			row = stateRows - 1
 		}
-		s.stage.DrawRegionScaled(atlas, col*cellW, row*cellH, cellW, cellH,
+		srcY := row * cellH
+		if srcY+cellH > atlas.Height {
+			srcY = baseRow * cellH
+		}
+		s.stage.DrawRegionScaled(atlas, srcX, srcY, cellW, cellH,
 			button.X, button.Y, button.W, button.H, 255)
 	}
 }
@@ -169,6 +192,25 @@ func (s *Session) drawScreenPageButtons(screen *vm.Screen) {
 // "同一张整屏图、只是按钮区域换成亮色版"。所以这里按按钮矩形裁 hover 图
 // 的同一块贴上去，而不是整张铺开——整张铺开会让所有按钮同时发亮。
 func (s *Session) drawScreenButtons(screen *vm.Screen) {
+	// 旧世代 H 场景回想的按钮文字不在底图里（hscbase01a 中央是空白），
+	// 必须由引擎画出来；否则玩家只看到一片空白，点哪里都可能命中
+	// 看不见的重叠热区。先铺半透明底，再画显示文字。
+	for _, button := range screen.Buttons {
+		if button.Text == "" {
+			continue
+		}
+		s.stage.Canvas().FillBlend(button.X, button.Y, button.W, button.H, 0x18, 0x20, 0x28, 0xB0)
+		size := 15
+		if button.H >= 26 {
+			size = 14
+		}
+		avail := button.W - 8
+		for size > 9 && runeAdvance(button.Text, size) > avail {
+			size--
+		}
+		s.drawUIRun(button.Text, button.X+4, button.Y+(button.H-size)/2,
+			size, 0xffffffff, avail)
+	}
 	for index, button := range screen.Buttons {
 		if index != s.screenHover {
 			continue
@@ -201,25 +243,49 @@ func (s *Session) drawScreenItems(screen *vm.Screen) {
 }
 
 // drawCgCell 画一个 CG 格子：缩略图 + （未解锁时）NO DATA 覆盖。
+//
+// 一个格子里是同一组 CG 的若干变体（fm_A02_0001..0004）：原版只要看过其中
+// 任意一张，整格就显示缩略图。缩略图也取**第一张已解锁的变体**，因为未看过
+// 的变体不该被剧透。
 func (s *Session) drawCgCell(screen *vm.Screen, item vm.ScreenItem, index int) {
 	if len(item.Names) == 0 {
 		s.drawMissingCell(screen, item)
 		return
 	}
-	name := item.Names[0]
-	unlocked := s.CgUnlockedByName(name)
-	if !unlocked {
-		s.drawMissingCell(screen, item)
-		return
+	var frame *grd.Image
+	for _, name := range item.Names {
+		if !s.CgUnlockedByName(name) {
+			continue
+		}
+		if img := s.stage.ResolveImage(name); img != nil && img.Width > 0 && img.Height > 0 {
+			frame = img
+			break
+		}
 	}
-	frame := s.stage.ResolveImage(name)
-	if frame == nil || frame.Width <= 0 || frame.Height <= 0 {
+	if frame == nil {
 		s.drawMissingCell(screen, item)
 		return
 	}
 	// 原版把整屏 1280x720 的 CG 等比缩进 180x104 的格子（两者都是 16:9，
 	// 所以缩放会铺满整格，不需要裁切）。
 	s.stage.DrawImageScaled(frame, item.X, item.Y, item.W, item.H, 255)
+	// 悬停：格子边框用 *_on 的同位置裁片（原版的高亮框就在底图上）。
+	s.drawCellHover(screen, item, index)
+}
+
+// drawCellHover 给悬停的格子盖一层高亮框（来自 BaseOn 的同矩形）。
+func (s *Session) drawCellHover(screen *vm.Screen, item vm.ScreenItem, index int) {
+	if s.screenHover != len(screen.Buttons)+index || screen.BaseOn == "" {
+		return
+	}
+	hover := s.cache.Get(screen.BaseOn)
+	if hover == nil {
+		return
+	}
+	if item.X+item.W > hover.Width || item.Y+item.H > hover.Height {
+		return
+	}
+	s.stage.DrawRegion(hover, item.X, item.Y, item.W, item.H, item.X, item.Y)
 }
 
 // drawSceneCell 画场景单元：封面取该脚本里的第一张 CG。
@@ -241,25 +307,44 @@ func (s *Session) drawSceneCell(screen *vm.Screen, item vm.ScreenItem, index int
 		return
 	}
 	s.stage.DrawImageScaled(cover, item.X, item.Y, item.W, item.H, 255)
-	s.drawUIRun(item.Names[0], item.X+8, item.Y+item.H-24, 16, 0xffffffff, item.W-16)
+	s.drawCellHover(screen, item, index)
 }
 
-// drawBGMRow 画一行 BGM：只有文字（原版是"标题 + 曲名"，没有缩略图）。
+// drawBGMRow 画一行 BGM。
+//
+// 曲名**不在脚本里**：musmode 底图已经把 16 首曲子的标题画在格子里，
+// musmode_on 是同一块的"反白"版本（白底 + 深色字）。所以这里只负责
+// 换底板：悬停或正在播放的那一行贴 *_on 的同一矩形，其余保持底图。
+//
+// 以前这里用 drawUIRun 把名字（BGM01）画在格子上，并且拿"网格内下标"和
+// screenHover（按钮数 + 网格下标）比较——两个下标口径不同，悬停永远不亮，
+// 同时底图上的日文标题旁边又多出一行 "BGM01"。
 func (s *Session) drawBGMRow(screen *vm.Screen, item vm.ScreenItem, index int) {
-	if len(item.Names) == 0 {
+	hoverIndex := len(screen.Buttons) + index
+	playing := len(item.Names) > 0 && s.galleryBGM == item.Names[0]
+	if hoverIndex != s.screenHover && !playing {
 		return
 	}
-	s.drawUIRun(item.Names[0], item.X+8, item.Y+6, 20, 0xffffffff, item.W-16)
-	if index == s.screenHover {
-		if img := s.cache.Get(screen.BaseOn); img != nil {
-			s.stage.DrawRegion(img, item.X, item.Y, item.W, item.H, item.X, item.Y)
-		}
+	img := s.cache.Get(screen.BaseOn)
+	if img == nil || item.W <= 0 || item.H <= 0 {
+		return
 	}
+	if item.X+item.W > img.Width || item.Y+item.H > img.Height {
+		return
+	}
+	s.stage.DrawRegion(img, item.X, item.Y, item.W, item.H, item.X, item.Y)
 }
 
 // drawMissingCell 画"空位/未完成"格子：原版的 nodata / incomplete 贴图。
 func (s *Session) drawMissingCell(screen *vm.Screen, item vm.ScreenItem) {
-	image := screen.Graphic.Empty
+	// 旧世代（MAIMIKO）0xC8 的第三个资源是 `plate`（128x96 的 NO DATA 板），
+	// VM 把它收进 Graphic.Incomplete；新世代同位置也是格子用的未解锁遮罩。
+	// 以前只看 Graphic.Empty，"nodata" 在旧作里又不存在，未解锁格子干脆
+	// 什么都不画，鉴赏页看起来就是一片空底图。
+	image := screen.Graphic.Incomplete
+	if image == "" {
+		image = screen.Graphic.Empty
+	}
 	if image == "" {
 		image = "nodata"
 	}
@@ -287,11 +372,17 @@ func (s *Session) drawScreenPercent(screen *vm.Screen) {
 }
 
 // drawPercentValue 按数值画达成率数字（没有界面上下文时也能用）。
+//
+// 底图 cgmodeNN 上「達成率」结束于 x≈1127、后面的「%」从 x≈1233 起，
+// 中间 1128..1232 这段空白就是放数字的位置。_system 的 VIEW_CG_PERCENT
+// 给的是 1031（“%”的起点）——右对齐到 % 前才是原版的样子：个位数时
+// 数字紧贴 %，两位数时向左延伸。
 func (s *Session) drawPercentValue(percent int) {
 	v := s.ui.View
-	x, y := v.PercentX, v.PercentY
-	if x <= 0 {
-		x = 1031
+	right := v.PercentX
+	y := v.PercentY
+	if right <= 0 {
+		right = 1231
 	}
 	if y <= 0 {
 		y = 86
@@ -300,7 +391,7 @@ func (s *Session) drawPercentValue(percent int) {
 	img := s.cache.Get("sys_number")
 	if img == nil {
 		// 没有数字图集时退回文字（其它世代的作品仍能显示）。
-		s.drawUIRun("達成率 "+digits+"%", x, y, 20, 0xffffffff, 200)
+		s.drawUIRun("達成率 "+digits+"%", right-140, y, 20, 0xffffffff, 200)
 		return
 	}
 	// 图集是 10 个等宽数字：第 i 个的源 x = i*字数宽，宽度 = 图宽/10。
@@ -316,7 +407,11 @@ func (s *Session) drawPercentValue(percent int) {
 	if unitH <= 0 {
 		unitH = img.Height
 	}
-	cx := x
+	// 1 = 右对齐到 PercentX（本作）：个位数贴着「%」、两位数向左延伸。
+	cx := right
+	if v.PercentAlign != 0 {
+		cx = right - unitW*len(digits)
+	}
 	for _, ch := range digits {
 		if ch < '0' || ch > '9' {
 			continue
@@ -374,6 +469,22 @@ func (s *Session) hitScreenButton(x, y int) int {
 		}
 	}
 	return -1
+}
+
+// screenItemAt 把"命中下标"换算成网格单元（按钮下标不算单元）。
+//
+// 本作把两类可点项放在同一份命中列表里：先按钮后网格单元。MUSIC GALLERY
+// 的曲目行是网格单元，但点它们不能走"标签跳转"，所以需要这个反查。
+func (s *Session) screenItemAt(index int) (vm.ScreenItem, bool) {
+	screen := s.screen
+	if screen == nil || index < 0 {
+		return vm.ScreenItem{}, false
+	}
+	itemIndex := index - len(screen.Buttons)
+	if itemIndex < 0 || itemIndex >= len(screen.Items) {
+		return vm.ScreenItem{}, false
+	}
+	return screen.Items[itemIndex], true
 }
 
 // screenLabel 返回某个命中下标对应的跳转标签。

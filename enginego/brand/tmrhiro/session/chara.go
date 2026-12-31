@@ -18,15 +18,19 @@ package session
 
 import (
 	"fmt"
+	"sort"
 
 	"kizuna/enginego/brand/tmrhiro/config"
+	"kizuna/enginego/brand/tmrhiro/grd"
 )
 
 // charaView 是立绘鉴赏器的运行态。
 type charaView struct {
-	// 四行的当前选择。
+	// 各列表的当前选择（角色/服装/姿态/アップ/表情/背景）。
 	character int
 	costume   int
+	pose      int
+	up        int
 	expr      int
 	bg        int
 	// zoom 是相对"整身铺满屏幕高度"的倍率；offset 是玩家用上下左右挪的像素。
@@ -37,6 +41,9 @@ type charaView struct {
 	dragging bool
 	dragX    int
 	dragY    int
+	// hoverRow 是当前悬停的列表行（0..3，-1 表示没有）。原版悬停时
+	// ◀/▶ 与名称框换成图集的亮色帧。
+	hoverRow int
 }
 
 // charaViewActive 报告是否停在立绘鉴赏器。
@@ -95,6 +102,22 @@ func (s *Session) charaExpressions() []string {
 	return nil
 }
 
+// charaPoses 返回当前角色页的姿态显示名。
+func (s *Session) charaPoses() []string {
+	if entry, ok := s.charaEntry(); ok {
+		return entry.Poses
+	}
+	return nil
+}
+
+// charaUps 返回当前角色页的アップ显示名。
+func (s *Session) charaUps() []string {
+	if entry, ok := s.charaEntry(); ok {
+		return entry.Ups
+	}
+	return nil
+}
+
 // charaMacro 返回当前选中组合对应的宏名。
 //
 // _charafilemacro 的键形如 fm_C01a_01_0_0_0_07 = 前缀 + 服装 + 表情后缀，
@@ -106,28 +129,81 @@ func (s *Session) charaMacro() string {
 	}
 	costume := ""
 	if len(entry.CostumeList) > 0 {
-		c := s.chara.costume
-		if c < 0 || c >= len(entry.CostumeList) {
-			c = 0
-		}
+		c := clampIndex(s.chara.costume, len(entry.CostumeList))
 		costume = entry.CostumeList[c]
 	}
 	suffix := ""
 	if len(entry.ExprList) > 0 {
-		e := s.chara.expr
-		if e < 0 || e >= len(entry.ExprList) {
-			e = 0
-		}
+		e := clampIndex(s.chara.expr, len(entry.ExprList))
 		suffix = entry.ExprList[e]
 	}
 	if entry.Prefix == "" || costume == "" || suffix == "" {
 		return ""
 	}
-	return entry.Prefix + costume + suffix
+	pose := ""
+	if len(entry.PoseList) > 0 {
+		pose = entry.PoseList[clampIndex(s.chara.pose, len(entry.PoseList))]
+	}
+	// アップ段夹在姿态与表情之间：REVENGE/KAZOKUSAIMIN 的宏是
+	// C01_00_0_0_0_01，少了 CharaUpList 就少两节，资源永远查不到。
+	up := ""
+	if len(entry.UpList) > 0 {
+		up = entry.UpList[clampIndex(s.chara.up, len(entry.UpList))]
+	}
+	return entry.Prefix + costume + pose + up + suffix
 }
 
-// charaRow 是四行里的一行。
+// firstCharaImage 枚举当前角色页的 costume/pose/expression，返回第一个
+// 能解码的 GRD。仅作为配置/索引异常时的兜底，正常路径仍用 charaMacro。
+func (s *Session) firstCharaImage() *grd.Image {
+	entry, ok := s.charaEntry()
+	if !ok {
+		return nil
+	}
+	costumes := entry.CostumeList
+	if len(costumes) == 0 {
+		costumes = []string{""}
+	}
+	poses := entry.PoseList
+	if len(poses) == 0 {
+		poses = []string{""}
+	}
+	ups := entry.UpList
+	if len(ups) == 0 {
+		ups = []string{""}
+	}
+	exprs := entry.ExprList
+	if len(exprs) == 0 {
+		exprs = []string{""}
+	}
+	for _, c := range costumes {
+		for _, p := range poses {
+			for _, u := range ups {
+				for _, e := range exprs {
+					name := entry.Prefix + c + p + u + e
+					if img := s.stage.ResolveImage(name); img != nil && img.Height > 0 {
+						return img
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// 立绘鉴赏器里行的类型：点击时决定循环哪一个列表。
+const (
+	charaRowKindCharacter = iota
+	charaRowKindBG
+	charaRowKindCostume
+	charaRowKindPose
+	charaRowKindUp
+	charaRowKindExpression
+)
+
+// charaRow 是鉴赏器里的一行。
 type charaRow struct {
+	kind     int
 	label    string
 	rect     config.Rect
 	arrowL   config.Rect
@@ -136,16 +212,17 @@ type charaRow struct {
 	hasRight bool
 }
 
-// charaRows 返回四行的几何与当前显示名。
+// charaRows 返回当前角色页的所有行。
 //
-// 行的位置：CharaStat 给第 1 行的 x/y/宽/高/步进，第 2..4 行沿用同样的 x/宽，
-// y 按原版配置里的 84/128/172 递增（步进 44 = 格高 30 + 间隔 14）。
-// 箭头不在配置里：图集 sys_charaview_button 的 (157,0,38,30) 是 ◀、(197,0,38,30) 是 ▶，
-// 原版把箭头贴在每行格子的左右外侧（箭头宽 38、行高 30），这里按同样的相对位置放。
+// 原版并不是固定四行：REVENGE 依次是 角色(y=40)、背景(84)、表情(128)、
+// 服装(172)、姿态(216)、アップ(260)；FEMALE 只有 角色/背景/服装/姿态/表情。
+// 每个 [CHARAxx] 段自己给出服装/姿态/アップ/表情的 y，不能按 44px 递推——
+// 以前把行固定成"角色/服装/表情/背景"四行，行的位置和显示内容全错，
+// 玩家看到的就是"明明有名字，列表却叠在一起、立绘也不换"。
 func (s *Session) charaRows() []charaRow {
 	view := s.ui.Chara
 	x, y := view.ListX, view.ListY
-	w, h, step := view.ListW, view.ListH, view.ListStep
+	w, h := view.ListW, view.ListH
 	if x <= 0 {
 		x = 1008
 	}
@@ -158,59 +235,57 @@ func (s *Session) charaRows() []charaRow {
 	if h <= 0 {
 		h = 30
 	}
-	if step <= 0 {
-		step = 44
-	}
-	// 四行的行距：配置里第 2..4 行的 y 是 84/128/172（相对第 1 行的 40 递增 44）。
-	// 用 44 而不是 CharaStat 的第 7 字段（那个是列表内步进 30），
-	// 否则四行会各压住下面 14px。
-	rowStep := 44
-	if step > h {
-		rowStep = step
-	} else {
-		rowStep = h + 14
-	}
+	// 箭头与名称框等高；图集里的箭头约 38px 宽（FEMALE 为 48px 比例）。
 	arrowW := 38
-	arrowSrcL := view.RowArrowLsrc
-	arrowSrcR := view.RowArrowRsrc
-	if arrowSrcL.W <= 0 {
-		arrowSrcL = config.Rect{X: 157, Y: 0, W: arrowW, H: h}
-		arrowSrcR = config.Rect{X: 197, Y: 0, W: arrowW, H: h}
+	if h >= 41 {
+		arrowW = 48
 	}
-	_ = arrowSrcR
 
-	rows := make([]charaRow, 0, 4)
-	labels := []string{"", "", ""}
-	if entry, ok := s.charaEntry(); ok {
-		_ = entry
-	}
-	if len(view.Characters) > 0 {
-		c := clampIndex(s.chara.character, len(view.Characters))
-		labels[0] = view.Characters[c]
-	}
-	costumes := s.charaCostumes()
-	if len(costumes) > 0 {
-		labels[1] = costumes[clampIndex(s.chara.costume, len(costumes))]
-	}
-	exprs := s.charaExpressions()
-	if len(exprs) > 0 {
-		labels[2] = exprs[clampIndex(s.chara.expr, len(exprs))]
-	}
-	bgLabel := ""
-	if len(view.BGList) > 0 {
-		bgLabel = view.BGList[clampIndex(s.chara.bg, len(view.BGList))].Label
-	}
-	for i, label := range append(labels, bgLabel) {
-		rect := config.Rect{X: x, Y: y + i*rowStep, W: w, H: h}
+	rows := make([]charaRow, 0, 6)
+	add := func(kind int, rect config.Rect, label string) {
+		if rect.W <= 0 || rect.H <= 0 {
+			rect = config.Rect{X: x, Y: y, W: w, H: h}
+		}
 		rows = append(rows, charaRow{
+			kind:     kind,
 			label:    label,
 			rect:     rect,
-			arrowL:   config.Rect{X: x - arrowW - 4, Y: rect.Y, W: arrowW, H: h},
-			arrowR:   config.Rect{X: x + w + 4, Y: rect.Y, W: arrowW, H: h},
+			arrowL:   config.Rect{X: rect.X - arrowW, Y: rect.Y, W: arrowW, H: rect.H},
+			arrowR:   config.Rect{X: rect.X + rect.W, Y: rect.Y, W: arrowW, H: rect.H},
 			hasLeft:  true,
 			hasRight: true,
 		})
 	}
+
+	entry, hasEntry := s.charaEntry()
+	// 角色行
+	label := ""
+	if len(view.Characters) > 0 {
+		label = view.Characters[clampIndex(s.chara.character, len(view.Characters))]
+	}
+	add(charaRowKindCharacter, view.CharacterRow, label)
+	// 背景行（[BG] 段的第二行）
+	bgLabel := ""
+	if len(view.BGList) > 0 {
+		bgLabel = view.BGList[clampIndex(s.chara.bg, len(view.BGList))].Label
+	}
+	add(charaRowKindBG, view.BGRow, bgLabel)
+	if hasEntry {
+		if len(entry.Costumes) > 0 {
+			add(charaRowKindCostume, entry.CostumeRow, entry.Costumes[clampIndex(s.chara.costume, len(entry.Costumes))])
+		}
+		if len(entry.Poses) > 0 {
+			add(charaRowKindPose, entry.PoseRow, entry.Poses[clampIndex(s.chara.pose, len(entry.Poses))])
+		}
+		if len(entry.Ups) > 0 && len(entry.UpList) > 0 {
+			add(charaRowKindUp, entry.UpRow, entry.Ups[clampIndex(s.chara.up, len(entry.Ups))])
+		}
+		if len(entry.Expressions) > 0 {
+			add(charaRowKindExpression, entry.ExprRow, entry.Expressions[clampIndex(s.chara.expr, len(entry.Expressions))])
+		}
+	}
+	// 按原版配置的 y 排序；若某行没有坐标（旧作品），保留加入顺序。
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].rect.Y < rows[j].rect.Y })
 	return rows
 }
 
@@ -233,7 +308,7 @@ func clampIndex(value, count int) int {
 // 点格子本体等于"下一项"，与箭头等价。
 func (s *Session) charaRowAt(x, y int) int {
 	for i, row := range s.charaRows() {
-		zh := row.rect.H + 14
+		zh := row.rect.H
 		rect := config.Rect{X: row.arrowL.X, Y: row.rect.Y, W: row.arrowR.X + row.arrowR.W - row.arrowL.X, H: zh}
 		if x >= rect.X && x < rect.X+rect.W && y >= rect.Y && y < rect.Y+zh {
 			return i
@@ -248,6 +323,11 @@ func (s *Session) charaRowAt(x, y int) int {
 func (s *Session) composeCharaView() {
 	view := s.ui.Chara
 	// 背景是整屏 GRD；[BG] 为空时原版就是黑底。
+	// 注意这里不能只清画布：stage.Compose 每一帧都会按 background/cg/chars
+	// 重画整帧，清完立刻被下一帧的舞台内容覆盖。所以把舞台的层数据也一起
+	// 清掉，改由 composeCharaView 自己贴背景与立绘。
+	s.stage.SetBackground("")
+	s.stage.ClearChars()
 	s.stage.Clear(0, 0, 0, 0xFF)
 	s.stage.SetCG("")
 	if len(view.BGList) > 0 {
@@ -256,20 +336,26 @@ func (s *Session) composeCharaView() {
 		}
 	}
 	if !s.chara.hidden {
-		if macro := s.charaMacro(); macro != "" {
-			if img := s.stage.ResolveImage(macro); img != nil {
-				// 立绘的虚拟屏幕是 1000x2048，整身缩进屏幕高度才是原版的默认比例。
-				frame := float64(frameHeight) / float64(img.Height)
-				zoom := s.chara.zoom
-				if zoom <= 0 {
-					zoom = 1
-				}
-				w := int(float64(img.Width) * frame * zoom)
-				h := int(float64(img.Height) * frame * zoom)
-				x := (frameWidth-w)/2 + s.chara.offsetX
-				y := (frameHeight-h)/2 + s.chara.offsetY
-				s.stage.DrawImageScaled(img, x, y, w, h, 255)
+		img := s.stage.ResolveImage(s.charaMacro())
+		if img == nil {
+			// 兜底：某些角色页的 Pose/Expression 列表没有对齐，或当前选择
+			// 了空格；枚举配置里第一个真实存在的宏，避免整块立绘消失。
+			img = s.firstCharaImage()
+		}
+		if img != nil && img.Height > 0 {
+			// 查看器默认把整张立绘（内容矩形）缩到画面高度，玩家先看到
+			// 完整人物，再用拡大/縮小调。按虚拟画布高度缩放会只剩 58%，
+			// 看起来就是“查看器里的立绘很小”。
+			frame := float64(s.frameH) / float64(img.Height)
+			zoom := s.chara.zoom
+			if zoom <= 0 {
+				zoom = 1
 			}
+			w := int(float64(img.Width) * frame * zoom)
+			h := int(float64(img.Height) * frame * zoom)
+			x := (s.frameW-w)/2 + s.chara.offsetX
+			y := (s.frameH-h)/2 + s.chara.offsetY
+			s.stage.DrawImageScaled(img, x, y, w, h, 255)
 		}
 	}
 	s.drawCharaRows()
@@ -293,8 +379,19 @@ func (s *Session) drawCharaRows() {
 	arrowSrcL := view.RowArrowLsrc
 	arrowSrcR := view.RowArrowRsrc
 	if arrowSrcL.W <= 0 {
-		arrowSrcL = config.Rect{X: 157, Y: 0, W: 38, H: view.ListH}
-		arrowSrcR = config.Rect{X: 197, Y: 0, W: 38, H: view.ListH}
+		if view.ListH >= 41 || view.ListW >= 190 {
+			// FEMALE 的图集是 196x41 的大格子，箭头在右侧两个 48x41 素材里。
+			arrowSrcL = config.Rect{X: img.Width - 96, Y: 0, W: 48, H: view.ListH}
+			arrowSrcR = config.Rect{X: img.Width - 48, Y: 0, W: 48, H: view.ListH}
+		} else {
+			arrowSrcL = config.Rect{X: 157, Y: 0, W: 38, H: view.ListH}
+			arrowSrcR = config.Rect{X: 197, Y: 0, W: 38, H: view.ListH}
+		}
+	}
+	// 图集高度不够时，行高按图集实际裁剪，避免 BlitRegion 因越界整块不画。
+	if view.ListH > 0 && arrowSrcL.H > img.Height {
+		arrowSrcL.H = img.Height
+		arrowSrcR.H = img.Height
 	}
 	fieldSrc := config.Rect{X: 0, Y: 0, W: img.Width, H: 0}
 	fieldSrc.W = view.ListW
@@ -302,14 +399,27 @@ func (s *Session) drawCharaRows() {
 	if img.Width >= 156 && fieldSrc.W <= 0 {
 		fieldSrc = config.Rect{X: 0, Y: 0, W: 156, H: 30}
 	}
-	for _, row := range s.charaRows() {
+	for rowIndex, row := range s.charaRows() {
 		// 名称框：图集第 0 格原尺寸贴（行宽与格宽同为 156）。
 		if fieldSrc.W > 0 && fieldSrc.H > 0 {
 			s.stage.DrawRegion(img, fieldSrc.X, fieldSrc.Y, fieldSrc.W, fieldSrc.H,
 				row.rect.X, row.rect.Y)
 		}
-		s.stage.DrawRegion(img, arrowSrcL.X, arrowSrcL.Y, arrowSrcL.W, arrowSrcL.H, row.arrowL.X, row.arrowL.Y)
-		s.stage.DrawRegion(img, arrowSrcR.X, arrowSrcR.Y, arrowSrcR.W, arrowSrcR.H, row.arrowR.X, row.arrowR.Y)
+		// 悬停的那一行把箭头换成图集第 1 行（亮色），与原版“◀ [名称] ▶”
+		// 的悬停反馈一致；其它行用第 0 行（深色）。
+		arrowRow := 0
+		if rowIndex == s.chara.hoverRow {
+			arrowRow = 1
+		}
+		if arrowRow*view.ListH+view.ListH > img.Height {
+			arrowRow = 0
+		}
+		arrowL := arrowSrcL
+		arrowR := arrowSrcR
+		arrowL.Y = arrowRow * view.ListH
+		arrowR.Y = arrowRow * view.ListH
+		s.stage.DrawRegion(img, arrowL.X, arrowL.Y, arrowL.W, arrowL.H, row.arrowL.X, row.arrowL.Y)
+		s.stage.DrawRegion(img, arrowR.X, arrowR.Y, arrowR.W, arrowR.H, row.arrowR.X, row.arrowR.Y)
 		if row.label == "" {
 			continue
 		}
@@ -394,11 +504,17 @@ func (s *Session) pointerCharaView(op uint32, x, y int) (bool, error) {
 		return true, nil
 	}
 	s.chara.dragging = false
+	if op == 0 {
+		// 悬停只更新高亮行，不改变选择（原版点 ◀/▶ 才换项）。
+		s.chara.hoverRow = s.charaRowAt(x, y)
+		s.dirty = true
+		return true, nil
+	}
 	if op != 1 && op != 3 {
 		// 移动/悬停不改变状态，但属于本界面（不能落到剧情推进）。
-		return op == 0, nil
+		return false, nil
 	}
-	// 四行：点箭头向左/右循环，点格子本体向右循环。
+	// 列表行：点左箭头向左循环，点格子本体/右箭头向右循环。
 	if index := s.charaRowAt(x, y); index >= 0 {
 		rows := s.charaRows()
 		row := rows[index]
@@ -406,7 +522,7 @@ func (s *Session) pointerCharaView(op uint32, x, y int) (bool, error) {
 		if x < row.rect.X {
 			delta = -1
 		}
-		s.stepCharaRow(index, delta)
+		s.stepCharaRow(row.kind, delta)
 		s.dirty = true
 		return true, nil
 	}
@@ -452,20 +568,26 @@ func (s *Session) pointerCharaView(op uint32, x, y int) (bool, error) {
 	return true, nil
 }
 
-// stepCharaRow 把第 row 行（0..3）的选择项循环移动 delta。
-func (s *Session) stepCharaRow(row, delta int) {
-	switch row {
-	case 0:
+// stepCharaRow 按行类型循环移动选择项。
+func (s *Session) stepCharaRow(kind, delta int) {
+	switch kind {
+	case charaRowKindCharacter:
 		s.chara.character = cycleIndex(s.chara.character, len(s.ui.Chara.Characters), delta)
-		// 换角色时服装/表情表整段换掉，下标必须回到 0：
+		// 换角色时服装/姿态/アップ/表情表整段换掉，下标必须回到 0：
 		// 上一角色的第 3 套衣服在新角色页里可能不存在，宏名会拼出空串。
 		s.chara.costume = 0
+		s.chara.pose = 0
+		s.chara.up = 0
 		s.chara.expr = 0
-	case 1:
+	case charaRowKindCostume:
 		s.chara.costume = cycleIndex(s.chara.costume, len(s.charaCostumes()), delta)
-	case 2:
+	case charaRowKindPose:
+		s.chara.pose = cycleIndex(s.chara.pose, len(s.charaPoses()), delta)
+	case charaRowKindUp:
+		s.chara.up = cycleIndex(s.chara.up, len(s.charaUps()), delta)
+	case charaRowKindExpression:
 		s.chara.expr = cycleIndex(s.chara.expr, len(s.charaExpressions()), delta)
-	case 3:
+	case charaRowKindBG:
 		s.chara.bg = cycleIndex(s.chara.bg, len(s.ui.Chara.BGList), delta)
 	}
 }
@@ -483,7 +605,7 @@ func cycleIndex(value, count, delta int) int {
 
 // DebugCharaState 是诊断用：立绘鉴赏器的选中项（日志/单测用）。
 func (s *Session) DebugCharaState() string {
-	return fmt.Sprintf("char=%d costume=%d expr=%d bg=%d zoom=%.2f off=(%d,%d) hidden=%v",
-		s.chara.character, s.chara.costume, s.chara.expr, s.chara.bg,
+	return fmt.Sprintf("char=%d costume=%d pose=%d up=%d expr=%d bg=%d zoom=%.2f off=(%d,%d) hidden=%v",
+		s.chara.character, s.chara.costume, s.chara.pose, s.chara.up, s.chara.expr, s.chara.bg,
 		s.chara.zoom, s.chara.offsetX, s.chara.offsetY, s.chara.hidden)
 }

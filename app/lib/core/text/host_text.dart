@@ -2,7 +2,7 @@
 ///
 /// 为什么这么做：krkr 引擎自己用 FreeType 光栅化字形，字形质量与字体可用性
 /// 因平台而异；把「字形 → 位图」这一步交给 Flutter（TextPainter + Impeller，
-/// 走系统字体），布局与合成仍留在 C++ 引擎里。enginec 侧对应
+/// 走系统字体），布局与合成仍留在 C++ 引擎里。enginekr 侧对应
 /// `environ/PlatformTextHook.h` 与 FFI 导出 `KzcEngineSetTextRenderer`。
 ///
 /// 两个 isolate 的角色：
@@ -33,7 +33,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 
 // ---------------------------------------------------------------------------
-// C ABI 结构（与 enginec/ffi/include/enginec/ffi/api.cppm 的
+// C ABI 结构（与 other/enginekr/ffi/include/enginekr/ffi/api.cppm 的
 // KzcTextRun/KzcTextBitmap 逐字段对齐：int 是 32 位，float 是 32 位）。
 // ---------------------------------------------------------------------------
 
@@ -358,7 +358,7 @@ bool _broken = false;
 /// 光栅化失败过的字形不再重试（缺字/字体名不合法是稳定结果，重试只是白烧 CPU）。
 final Set<_RunKey> _failed = <_RunKey>{};
 
-/// 把 Flutter 字形光栅化器注册给 enginec。
+/// 把 Flutter 字形光栅化器注册给 enginekr。
 ///
 /// 未注册或光栅化失败时，C++ 侧自动回退到 FreeType，不会中断渲染。
 ///
@@ -374,7 +374,7 @@ final Set<_RunKey> _failed = <_RunKey>{};
 /// isolate 调 invoke，等于跨 isolate 调一个 isolate-local 回调——未定义行为。
 /// 所以注册权交给"真正跑 invoke 的那个 isolate"，root 侧只准备光栅化服务。
 ///
-/// [library] 是已打开的 libenginec（worker isolate 在创建引擎前已经打开过它，
+/// [library] 是已打开的 libenginekr（worker isolate 在创建引擎前已经打开过它，
 /// 直接复用，避免重复 dlopen）。[rasterizer] 是 root isolate 的
 /// [HostTextRasterizer.sendPort]；省略时认为注册方自己就在 root isolate 上，
 /// 就地异步光栅化（只有单 isolate 的宿主会走到这条路）。
@@ -407,7 +407,7 @@ void installHostText([DynamicLibrary? library, SendPort? rasterizer]) {
     _callable = callable;
     _installed = callable.nativeFunction;
   } catch (error) {
-    // 旧版 libenginec 没有这个导出，或当前平台没有 enginec：保持 FreeType。
+    // 旧版 libenginekr 没有这个导出，或当前平台没有 enginekr：保持 FreeType。
     debugPrint('host_text: text renderer not installed: $error');
     _callable?.close();
     _callable = null;
@@ -505,7 +505,11 @@ bool _onTextRun(Pointer<KzcTextRun> runPtr, Pointer<KzcTextBitmap> outPtr) {
 /// 这里在引擎同步调用栈上执行，只做"发消息 / 排 timer"这种 O(1) 的活；真正的
 /// TextPainter 排版在事件循环里跑，不占住调用线程。
 void _request(_RunKey key) {
-  if (_broken || _failed.contains(key) || !_inflightKeys.add(key)) {
+  // A menu can request hundreds of new glyphs in one native tick. Let
+  // FreeType handle overflow so the display isolate can keep presenting frames.
+  const maxPendingGlyphs = 8;
+  if (_broken || _inflight.length >= maxPendingGlyphs ||
+      _failed.contains(key) || !_inflightKeys.add(key)) {
     return;
   }
   final id = _nextRequestId++;

@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 
 import '../../../library/viewmodel/library_notifier.dart';
 import '../../viewmodel/settings_notifier.dart';
+import 'kizuna_setting_icon.dart';
 
 /// 游戏根目录这一行：显示当前目录名，点开共用对话框修改。
 ///
@@ -42,7 +43,7 @@ class GameRootTile extends AbstractSettingsTile {
         final l10n = AppLocalizations.of(context);
         final root = ref.watch(gameRootProvider);
         return SettingsTile.navigation(
-          leading: const Icon(Icons.folder_outlined),
+          leading: KizunaSettingIcon(Icons.folder_outlined),
           title: Text(l10n.gameSettingsRootTitle),
           value: Text(
             root.isEmpty ? l10n.settingsGameRootHint : p.basename(root),

@@ -1,5 +1,5 @@
-import '../../../core/bridge/kernel_bridge.dart';
 import '../../../core/settings/settings.dart';
+import '../engine/engine_events.dart';
 
 /// 翻译任务的一次运行状态。
 enum TranslationJobState { idle, running, done, failed, canceled }
@@ -35,11 +35,8 @@ class TranslationState {
   final List<TranslatorPreset> presets;
   final String selectedPresetId;
   final TranslatorParameters parameters;
-  final List<KernelTranslateFormat> formats;
-  final bool formatsLoading;
   final TranslationJobState jobState;
   final bool isRunning;
-  final int taskId;
   final double progress;
   final String progressText;
   final int promptTokens;
@@ -51,8 +48,8 @@ class TranslationState {
   final List<TranslationLog> logs;
   final bool? lastOk;
 
-  /// 错误码而不是错误文案：`no-file` / `no-preset` / `no-format` 或内核异常。
-  /// 视图按 code 取本地化文案，避免中英文混排。
+  /// A validation code or a diagnostic from the translation host. The view
+  /// localizes codes while keeping file and codec details available.
   final String error;
 
   const TranslationState({
@@ -62,11 +59,8 @@ class TranslationState {
     this.presets = const <TranslatorPreset>[],
     this.selectedPresetId = '',
     this.parameters = const TranslatorParameters(),
-    this.formats = const <KernelTranslateFormat>[],
-    this.formatsLoading = false,
     this.jobState = TranslationJobState.idle,
     this.isRunning = false,
-    this.taskId = 0,
     this.progress = 0,
     this.progressText = '',
     this.promptTokens = 0,
@@ -101,11 +95,8 @@ class TranslationState {
     List<TranslatorPreset>? presets,
     String? selectedPresetId,
     TranslatorParameters? parameters,
-    List<KernelTranslateFormat>? formats,
-    bool? formatsLoading,
     TranslationJobState? jobState,
     bool? isRunning,
-    int? taskId,
     double? progress,
     String? progressText,
     int? promptTokens,
@@ -126,11 +117,8 @@ class TranslationState {
       presets: presets ?? this.presets,
       selectedPresetId: selectedPresetId ?? this.selectedPresetId,
       parameters: parameters ?? this.parameters,
-      formats: formats ?? this.formats,
-      formatsLoading: formatsLoading ?? this.formatsLoading,
       jobState: jobState ?? this.jobState,
       isRunning: isRunning ?? this.isRunning,
-      taskId: taskId ?? this.taskId,
       progress: progress ?? this.progress,
       progressText: progressText ?? this.progressText,
       promptTokens: promptTokens ?? this.promptTokens,
@@ -144,4 +132,14 @@ class TranslationState {
       error: error ?? this.error,
     );
   }
+
+  /// 仪表盘用的聚合统计（token/请求/速度）。
+  EngineStats get stats => EngineStats(
+        promptTokens: promptTokens,
+        completionTokens: completionTokens,
+        requests: requests,
+        failed: failed,
+        elapsedMs: elapsedMs,
+        unitsPerSecond: unitsPerSecond,
+      );
 }

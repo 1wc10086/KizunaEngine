@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// 在系统浏览器里打开链接。
@@ -14,6 +17,36 @@ Future<bool> openExternalUrl(String url) async {
   try {
     return await launchUrl(uri, mode: LaunchMode.externalApplication);
   } catch (_) {
+    return false;
+  }
+}
+
+const _gameFileChannel = MethodChannel('kizuna/game_files');
+
+Future<bool> openGameFile(String path) async {
+  if (!Platform.isAndroid) {
+    return openExternalUrl(Uri.file(path, windows: Platform.isWindows).toString());
+  }
+  return _sendGameFile('open', path);
+}
+
+Future<bool> shareGameCapture(String path, String text) async {
+  if (!Platform.isAndroid) {
+    return openGameFile(path);
+  }
+  return _sendGameFile('share', path, text);
+}
+
+Future<bool> _sendGameFile(String action, String path, [String? text]) async {
+  try {
+    await _gameFileChannel.invokeMethod<void>(
+      action,
+      <String, Object?>{'path': path, if (text != null) 'text': text},
+    );
+    return true;
+  } on PlatformException {
+    return false;
+  } on MissingPluginException {
     return false;
   }
 }

@@ -36,6 +36,9 @@ type Slot struct {
 	CallStack []string `json:"call_stack,omitempty"`
 	// Vars 是脚本变量（$glo/$tmp/$flg 三类，键是原样变量名）。
 	Vars map[string]int32 `json:"vars,omitempty"`
+	// StringVars 是字符串变量（本作的 ＄α 主角名）。不存它，读档后正文里
+	// 的主角名会退化成字面的「＄α」。
+	StringVars map[string]string `json:"string_vars,omitempty"`
 	// Stage 是画面快照：背景、立绘、CG、覆盖色。读档要“原地继续”，
 	// 不存这些就得重跑一遍剧本才能画出同一屏，玩家会看到黑屏再闪一下。
 	Stage StageState `json:"stage"`
@@ -57,10 +60,14 @@ type StageState struct {
 
 // CharSlot 是立绘槽快照。
 type CharSlot struct {
-	Name  string  `json:"name"`
-	X     int     `json:"x"`
-	Y     int     `json:"y"`
-	Scale float64 `json:"scale"`
+	Name  string   `json:"name,omitempty"`
+	Parts []string `json:"parts,omitempty"`
+	X     int      `json:"x"`
+	Y     int      `json:"y"`
+	Scale float64  `json:"scale"`
+	// XFit 表示 X 是虚拟画布坐标（新世代单人脚本的 /x/），读档后要
+	// 继续按同一个倍率缩放；漏掉会让读档后的立绘横向跳到屏幕中央。
+	XFit bool `json:"xfit,omitempty"`
 }
 
 // Store 管理 <game>/kizuna-save/ 下的槽位文件。

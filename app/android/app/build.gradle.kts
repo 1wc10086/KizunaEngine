@@ -15,7 +15,9 @@ plugins {
 android {
     namespace = "com.kizuna.engine"
     compileSdk = 36
-    ndkVersion = "27.3.13750724"
+    // 与 CI workflow、enginekr CMake、Go Makefile 共用同一个 NDK（r30），
+    // 避免 APK 内出现两套 libc++ 运行时。
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         applicationId = "com.kizuna.engine"

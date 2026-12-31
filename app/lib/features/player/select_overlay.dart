@@ -110,6 +110,9 @@ class _SelectOverlayState extends State<SelectOverlay> {
                   height: (item.height <= 0 ? 1 : item.height) * scale,
                   child: MouseRegion(
                     onEnter: (_) {
+                      if (item.disabled) {
+                        return;
+                      }
                       _hovered = item.index;
                       widget.onHover(
                           item.x + item.width ~/ 2, item.y + item.height ~/ 2);
@@ -126,6 +129,10 @@ class _SelectOverlayState extends State<SelectOverlay> {
                         return GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTapDown: (details) {
+                            // Disabled items render greyed and never pick.
+                            if (item.disabled) {
+                              return;
+                            }
                             final box = itemContext.size;
                             final local = details.localPosition;
                             final dx = box == null || box.width <= 0
@@ -140,7 +147,9 @@ class _SelectOverlayState extends State<SelectOverlay> {
                             child: CustomPaint(
                               painter: _SelectItemPainter(
                                 image: _images[item.frame],
-                                highlighted: _hovered == item.index,
+                                highlighted:
+                                    !item.disabled && _hovered == item.index,
+                                disabled: item.disabled,
                                 text: item.text,
                                 textX: item.textX * scale,
                                 textY: item.textY * scale,
@@ -178,6 +187,7 @@ class _SelectOverlayState extends State<SelectOverlay> {
 class _SelectItemPainter extends CustomPainter {
   final ui.Image? image;
   final bool highlighted;
+  final bool disabled;
   final String text;
   final double textX;
   final double textY;
@@ -189,6 +199,7 @@ class _SelectItemPainter extends CustomPainter {
   const _SelectItemPainter({
     required this.image,
     required this.highlighted,
+    this.disabled = false,
     required this.text,
     required this.textX,
     required this.textY,
@@ -206,6 +217,11 @@ class _SelectItemPainter extends CustomPainter {
       final src = Rect.fromLTWH(
           0, highlighted ? half : 0, img.width.toDouble(), half);
       final paint = Paint()..filterQuality = FilterQuality.medium;
+      if (disabled) {
+        // Desaturate towards grey for disabled items (image stays visible).
+        paint.colorFilter =
+            const ColorFilter.mode(Color(0xFF808080), BlendMode.modulate);
+      }
       canvas.drawImageRect(img, src, Offset.zero & size, paint);
     }
     if (text.isEmpty) {
@@ -215,7 +231,9 @@ class _SelectItemPainter extends CustomPainter {
       text: TextSpan(
         text: text,
         style: TextStyle(
-          color: highlighted ? selectColor : defaultColor,
+          color: disabled
+              ? const Color(0xFF9E9E9E)
+              : (highlighted ? selectColor : defaultColor),
           fontSize: 16 * (scale <= 0 ? 1 : scale),
         ),
       ),
@@ -234,6 +252,7 @@ class _SelectItemPainter extends CustomPainter {
   @override
   bool shouldRepaint(_SelectItemPainter oldDelegate) {
     return oldDelegate.image != image ||
+        oldDelegate.disabled != disabled ||
         oldDelegate.highlighted != highlighted ||
         oldDelegate.text != text ||
         oldDelegate.textX != textX ||

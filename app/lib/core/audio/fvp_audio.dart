@@ -58,9 +58,11 @@ final class _FvpVoice implements AudioVoice {
 
   @override
   bool disposed = false;
+  bool seeking = false;
 }
 
-class FvpAudioBackend implements AudioBackend {
+class FvpAudioBackend
+    implements AudioBackend, AudioPositionBackend, AudioSeekBackend, AudioTimelineBackend, AudioLoopBackend {
   FvpAudioBackend();
 
   /// Preparing a corrupt or unsupported container must not hang the caller: mdk
@@ -116,6 +118,7 @@ class FvpAudioBackend implements AudioBackend {
     required bool loop,
     required bool stream,
     required bool paused,
+    Duration startAt = Duration.zero,
   }) async {
     if (!_ready || _closed) {
       return null;
@@ -128,7 +131,9 @@ class FvpAudioBackend implements AudioBackend {
       // one-shot, which is also mdk's default.
       player.loop = loop ? -1 : 0;
       player.volume = _clamp(volume);
-      final result = await player.prepare().timeout(_prepareTimeout);
+      final result = await player
+          .prepare(position: startAt.inMilliseconds)
+          .timeout(_prepareTimeout);
       // mdk's prepare() contract: 0 = prepared, -1 = already loading/loaded
       // (also fine for us), any other negative value is a failure.
       if (result != 0 && result != -1) {
@@ -185,6 +190,15 @@ class FvpAudioBackend implements AudioBackend {
   }
 
   @override
+  void setLooping(AudioVoice voice, bool loop, Duration start, Duration end) {
+    if (voice is! _FvpVoice || voice.disposed) return;
+    try {
+      voice.player.loop = loop ? -1 : 0;
+      voice.loop = loop;
+    } catch (_) {}
+  }
+
+  @override
   void setPaused(AudioVoice voice, bool paused) {
     if (voice is! _FvpVoice || voice.disposed) {
       return;
@@ -194,6 +208,65 @@ class FvpAudioBackend implements AudioBackend {
       voice.player.state =
           paused ? mdk.PlaybackState.paused : mdk.PlaybackState.playing;
     } catch (_) {}
+  }
+
+  @override
+  bool configureTimeline(
+    AudioVoice voice, {
+    required double rate,
+    required Duration startAt,
+    required Duration loopStart,
+    required Duration loopEnd,
+  }) {
+    if (voice is! _FvpVoice || voice.disposed) {
+      return false;
+    }
+    try {
+      if (rate != 1.0) {
+        voice.player.playbackRate = rate;
+      }
+      // MDK's range also bounds the initial playback. Leave an intro
+      // before loopStart intact and seek after reaching loopEnd.
+      if (voice.loop && loopEnd > loopStart && startAt >= loopStart) {
+        voice.player.setRange(from: loopStart.inMilliseconds, to: loopEnd.inMilliseconds);
+        return true;
+      }
+    } catch (_) {
+      // The player may have lost its decoder between prepare and configure.
+    }
+    return false;
+  }
+
+  @override
+  void seekTo(AudioVoice voice, Duration position) {
+    if (voice is! _FvpVoice || voice.disposed || voice.seeking) {
+      return;
+    }
+    voice.seeking = true;
+    unawaited(_seek(voice, position));
+  }
+
+  Future<void> _seek(_FvpVoice voice, Duration position) async {
+    try {
+      await voice.player.seek(position: position.inMilliseconds);
+    } catch (_) {
+      // The voice can be disposed before MDK reports seek completion.
+    } finally {
+      voice.seeking = false;
+    }
+  }
+
+  @override
+  Duration? position(AudioVoice voice) {
+    if (voice is! _FvpVoice || voice.disposed) {
+      return null;
+    }
+    try {
+      final position = voice.player.position;
+      return position < 0 ? null : Duration(milliseconds: position);
+    } catch (_) {
+      return null;
+    }
   }
 
   @override

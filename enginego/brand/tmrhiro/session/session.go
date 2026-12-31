@@ -12,8 +12,10 @@
 package session
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +25,7 @@ import (
 
 	bishopgfx "kizuna/enginego/brand/bishop/gfx"
 	"kizuna/enginego/brand/tmrhiro/audio"
+	"kizuna/enginego/brand/tmrhiro/origsave"
 	"kizuna/enginego/brand/tmrhiro/config"
 	"kizuna/enginego/brand/tmrhiro/grd"
 	"kizuna/enginego/brand/tmrhiro/pac"
@@ -55,6 +58,10 @@ var (
 // Session 是单局运行态。
 type Session struct {
 	dir      string
+	// frameW/frameH 是本作的原始画布尺寸：新世代 1280x720，旧世代
+	// （MAIMIKO）800x600。不能全局写死 1280x720——800x600 的背景图只
+	// 填左上角，标题与对白坐标也会整体错位。
+	frameW, frameH int
 	cacheDir string
 	set      *pac.Set
 	cache    *grd.Cache
@@ -107,8 +114,15 @@ type Session struct {
 	showPrompt   bool
 	// lastMessageWasRead 决定正文用 TEXT_COLOR 还是 TEXT_READ_COLOR。
 	lastMessageWasRead bool
+	// lastTextKey 是上一次已读判定使用的脚本#记录键；正文相同但在不同
+	// 记录里的两句必须各自重新判定，否则会把上一句的黄色状态带过来。
+	lastTextKey string
 	// hoveredToolbar 是底部工具条当前悬停的按钮下标（-1 表示没有）。
 	hoveredToolbar int
+	// toolbarPressed/toolbarPressedAt 记录刚按下的按钮，画出原版图集的
+	// 第 2 行（按下态）约 150ms，给玩家即时反馈。
+	toolbarPressed   int
+	toolbarPressedAt time.Time
 	// chara 是立绘鉴赏器的运行态（角色/服装/表情/缩放）。
 	chara charaView
 	// screen 是脚本定义的界面（鉴赏/立绘/选择/确认），由 vm.ScreenState 同步。
@@ -151,6 +165,9 @@ type Session struct {
 
 	// 名字输入（NAME）：原版的系统对话框，优先于其它界面。
 	nameEntry nameEntry
+	// nameEntryNoReplay 表示这次姓名输入来自旧世代 0xAA 命令：
+	// 确认后不能再 Replay 当前记录，否则会重新执行 0xAA 打开对话框。
+	nameEntryNoReplay bool
 
 	// hostRequest 是引擎请求宿主执行的界面动作（settings/title/gallery/exit）。
 	hostRequest       string
@@ -167,20 +184,55 @@ type Session struct {
 	autoWait             int
 	// autoActive 是宿主的 AUTO 状态（原版 AUTO 也加速正文与停顿）。
 	autoActive bool
+	// hostSkip 是宿主的 SKIP 状态（与设置里的“未読もスキップ”不同）。
+	hostSkip bool
+	// bgmVolumeChanged 标记本次滑杆改动是否动了 BGM 音量（见 applySystemSlide）。
+	bgmVolumeChanged bool
+	// vulgarWords 是 _vulgarword 的词表（见 messagewindow 的淫语着色）。
+	vulgarWords []string
 
 	// preview 是宿主传来的鉴赏预览图（core.GalleryComposer）。
 	preview core.Frame
+
+	// thumbPreview 是"下一次存档用的画面缩略图"（128x72 BGRA）。
+	//
+	// 原版在存档界面打开**之前**截游戏画面写进 savedata；我们的存档界面与
+	// 剧情画在同一张画布上，若在 Save 时截 canvas，缩略图里就是存档界面本身
+	// （整片深色，看起来像全黑）。所以在每次合成时、叠加界面层之前把画面缩成
+	// 小图留一份，Save 直接用它。缩略图只有 128x72，每次采样 9216 个像素，
+	// 不需要为它复制整帧。
+	thumbPreview   save.Thumb
+	thumbPreviewOK bool
+	thumbPreviewAt time.Time
+	// nameFields 是姓名输入要填的字段数（1 起）：教师这类作品的主角名是
+	// "＄α＄β"（姓 + 名），脚本用 op0/0x41 的第二个字节声明额外字段数。
+	nameFields int
+	// galleryBGM 是 MUSIC GALLERY 里正在播放的曲目名（高亮那一行用）。
+	// 鉴赏页的曲目格子是"脚本给的资源名 + 底图里画好的曲名"，点一下由引擎
+	// 直接播放，不走脚本标签（脚本里没有同名的标签可跳）。
+	galleryBGM string
 
 	// backlog 是已读文本（回想界面用）。
 	backlog    []core.TextUnit
 	backlogSeq uint32
 	// seen 是从原版全局存档继承的已读集合（目前只保留在本会话）。
 	settingsPath string
-	dirty        bool
+	// readMarksPath / readMarks 是"既読"全局表：原版把它写在全局存档里，
+	// 与槽位存档无关——二周目、换存档都靠它判断"这句话读过没有"。
+	// SKIP 的默认策略是"未読で止まる"，没有这张表的话每次开新游戏都算全未读，
+	// 一键 SKIP 立刻被第一句拦下（玩家看到的就是"快进没用"）。
+	readMarksPath  string
+	readMarks      map[string]bool
+	readMarksDirty bool
+	readMarksAt    time.Time
+	dirty          bool
+	// progressDirty 表示解锁集自上次写盘后又有变化（见 markProgressDirty）。
+	progressDirty     bool
+	progressFlushedAt time.Time
 }
 
 // New 建 Session。
-func New() *Session { return &Session{} }
+func New() *Session { return &Session{frameW: frameWidth, frameH: frameHeight} }
 
 // Open 打开游戏目录。
 func (s *Session) Open(dir string) (core.Info, error) { return s.OpenExtras(dir, nil, "") }
@@ -215,12 +267,55 @@ func (s *Session) OpenExtras(dir string, extraDirs []string, cacheDir string) (c
 	s.audio = audio.NewMaterializer(filepath.Join(s.cacheDir, "audio"))
 
 	s.cache = grd.NewCache(func(name string) ([]byte, error) { return s.set.Entry(name) })
-	s.stage = stage.NewStage(s.cache)
 
 	s.loadConfigs()
+	if s.system != nil {
+		// GAME_TITLE 是原版窗口标题；没有时保留品牌名，宿主仍能显示。
+		title := strings.TrimSpace(s.system.Get("GAMESYSTEM", "GAME_TITLE"))
+		if title == "" {
+			title = strings.TrimSpace(s.system.Get("", "GAME_TITLE"))
+		}
+		if title != "" {
+			s.title = title
+		}
+	}
+	// 画布尺寸在 _system 里（新世代 1280x720）；旧世代没有 _system，
+	// 原 EXE 固定 800x600，GRD 头也是 800x600。这里以配置/首张标题图
+	// 的虚拟屏幕为准，避免把 4:3 素材塞进 16:9 画布。
+	s.frameW, s.frameH = 1280, 720
+	if s.system != nil {
+		if w := s.system.Int("SYSTEM", "DEF_WINDOW_WIDTH", 0); w > 0 {
+			s.frameW = w
+		}
+		if h := s.system.Int("SYSTEM", "DEF_WINDOW_HEIGHT", 0); h > 0 {
+			s.frameH = h
+		}
+	} else {
+		s.frameW, s.frameH = 800, 600
+	}
+	if s.ui == nil {
+		// 没有 _system 的旧世代作品（MAIMIKO）也要有对话框/选择肢布局，
+		// 否则引擎会静默不画对白、点击也找不到选项。
+		s.ui = config.DefaultUI(s.frameW, s.frameH)
+		// 旧世代没有 SYS_DEF_*：给一套能玩的中间档默认值。
+		s.bgmVolume, s.seVolume, s.voiceVolume = 0.65, 0.9, 0.8
+		s.textSpeed, s.autoSpeed = 6, 6
+		s.autoWait = autoWaitFromSpeed(s.autoSpeed)
+		s.windowBaseDraw = false
+	} else {
+		s.ui.ScreenW, s.ui.ScreenH = s.frameW, s.frameH
+	}
+	s.stage = stage.NewStageSized(s.cache, s.frameW, s.frameH)
 	s.loadMacros()
 
 	s.vm = vm.New(func(name string) ([]byte, error) { return s.set.Entry(name) }, entryStart)
+	s.vm.SetFrameSize(s.frameW, s.frameH)
+	// 主角名默认值：新世代会在 sys_name_change 弹输入框，旧世代
+	// （MAIMIKO）的 GAMESTART 路径不经过输入框，必须先把 ＄α 填上，
+	// 否则正文里的主角名永远显示字面的“＄α”。
+	s.vm.SetVar("＄α", "アーロン")
+	s.vm.SetVar("＄β", "")
+	s.vm.SetVar("＄γ", "")
 
 	// 存档目录放在游戏目录下（不可写时退回缓存），与其它品牌一致。
 	saveDir := gameDir
@@ -229,22 +324,34 @@ func (s *Session) OpenExtras(dir string, extraDirs []string, cacheDir string) (c
 	}
 	s.store = save.New(filepath.Join(saveDir, "kizuna-save"))
 	s.settingsPath = filepath.Join(saveDir, "kizuna-settings.json")
-	s.loadSettings()
-
-	s.openedAt = time.Now()
-	s.atTitle = true
+	s.readMarksPath = filepath.Join(saveDir, "kizuna-readmarks.txt")
+	// 解锁集必须先建表再读设置：loadSettings 会把文件里的解锁位填进来，
+	// 顺序反了就会被后面的 make(map) 清空（玩家重开游戏后図鑑全变 NO DATA）。
 	s.unlockedCG = make(map[string]bool)
 	s.unlockedScene = make(map[int]bool)
+	s.loadSettings()
+	// 已读表要在 VM 建好之后装进去：它决定 SKIP 会不会被"未読"拦下。
+	s.loadReadMarks()
+	// 原版存档（save/savedata.NNN）只导入一次：全局槽提供 CG/H 场景解锁
+	// 与已读位图，普通槽（MAIMIKO）转成内部 JSON。原版文件本身不改写。
+	s.importOriginalProgress()
+
+	s.openedAt = time.Now()
+	s.hoveredToolbar = -1
+	s.toolbarPressed = -1
+	s.atTitle = true
 	s.step = core.StepAwaitTitle
-	s.title = "TMR-Hiro"
+	if s.title == "" {
+		s.title = "TMR-Hiro"
+	}
 	s.messageVisible = false
 	s.dirty = true
 	s.buildTitleMenu()
 
 	core.Logf("tmrhiro: open %s (%d archives, %d entries)", gameDir, len(set.Archives()), set.TotalEntries())
 	return core.Info{
-		Width:      frameWidth,
-		Height:     frameHeight,
+		Width:      s.frameW,
+		Height:     s.frameH,
 		Title:      s.title,
 		Version:    "1.0.0",
 		EntryCount: set.TotalEntries(),
@@ -253,6 +360,9 @@ func (s *Session) OpenExtras(dir string, extraDirs []string, cacheDir string) (c
 
 // Close 释放归档缓存。
 func (s *Session) Close() error {
+	// 解锁集/设置必须落盘：宿主切游戏或退出时不再有其它机会写。
+	s.flushProgress()
+	s.flushReadMarks()
 	if s.set != nil {
 		s.set.Close()
 		s.set = nil
@@ -273,7 +383,7 @@ func (s *Session) Info() core.Info {
 	if s.set != nil {
 		entries = s.set.TotalEntries()
 	}
-	return core.Info{Width: frameWidth, Height: frameHeight, Title: title, Version: "1.0.0", EntryCount: entries}
+	return core.Info{Width: s.frameW, Height: s.frameH, Title: title, Version: "1.0.0", EntryCount: entries}
 }
 
 // CurrentStep 供 OpFrame 读当前步。
@@ -296,47 +406,86 @@ func (s *Session) Start(entry uint32) (core.Step, error) {
 
 func (s *Session) startTitle() (core.Step, error) {
 	s.openedAt = time.Now()
-	s.atTitle = true
-	s.unlockedCG = make(map[string]bool)
-	s.unlockedScene = make(map[int]bool)
-	s.step = core.StepAwaitTitle
+	// 注意 atTitle 先置 false：`start` 开头是品牌 logo / 警告页 / 标题淡入，
+	// 中间夹着 0x82 毫秒等待。以前这里先把它当标题态，导致 Run 被 `if atTitle`
+	// 提前截断，等待与淡入全被跳过。现在先按剧情路径推进，等 VM 真正停在
+	// 标题菜单的 AwaitTitle 时再由 settleTitleState 切回标题态。
+	s.atTitle = false
+	s.step = core.StepContinue
 	s.messageVisible = false
 	s.text = ""
 	s.speaker = ""
 	s.hostRequest = ""
+	s.titleMenu = nil
+	s.titleBase = ""
+	s.titleHover = ""
+	s.hoveredKey = ""
+	// 再进标题时必须丢掉上一张脚本界面：否则 mapStep 会把第一个标题
+	// 停点映射成 AwaitSelect，pump 只在 AwaitTitle 时结算标题态，标题
+	// 永远进不去、第一次点击推进了剧本。
+	s.screen = nil
+	s.screenHover = -1
+	s.overlay = overlayNone
+	s.confirm = nil
 	// 标题菜单必须由脚本生成：`start` 前半段负责品牌页面与标题底图，
 	// 随后的 0x82/0x92/0x23/0x10 才是菜单定义。不跑脚本就画不出菜单，
 	// 宿主只能看到一张没有按钮的底图。
 	if s.vm != nil {
 		if err := s.vm.Start(entryStart); err != nil {
 			s.lastErr = err.Error()
-		} else if step := s.vm.Run(commandBudget); step != vm.StepAwaitTitle {
-			// 脚本没停在标题（例如没有按钮定义）时仍按标题态处理，
-			// 让宿主用固定布局兜底，而不是掉进剧情。
-			core.Logf("tmrhiro: start 未停在标题 (step=%d)", step)
+			s.step = core.StepFaulted
+			return s.step, err
 		}
-		// absorb 必须跑：start 的 TITLE2 段用 `op3/0x00 BGM01` 起标题曲，
-		// 这类音频事件只在 absorb 里被物化并排进 s.pending。以前这里直接返回，
-		// 事件留在 VM 的 drain 队列里，玩家要在标题页点一下（触发一次 pump）
-		// 才能听到音乐——就是"进主界面没音乐、点了才播"的根因。
-		s.absorb()
+		// pump 会跑完第一段（或停在第一个毫秒等待），并把标题曲排进音频队列。
+		// 一次只推进到下一个停点，不再用一个 RPC 跑完整段开场。
+		step, err := s.pump(commandBudget)
+		if err != nil {
+			return step, err
+		}
+		if step == core.StepAwaitTitle && s.atTitle {
+			s.buildTitleMenu()
+			// 预处理标题背景与悬停图缓存，避免第一次合成时卡住一帧。
+			base, hover := s.titleBase, s.titleHover
+			if base == "" {
+				base, hover = "title3", "title3_on"
+			}
+			s.cache.Get(base)
+			if hover != "" {
+				s.cache.Get(hover)
+			}
+		}
+		return s.step, nil
 	}
+	s.step = core.StepAwaitTitle
+	s.atTitle = true
 	s.buildTitleMenu()
-	// 预处理标题背景与悬停图缓存，避免第一次合成时卡住一帧。
-	base, hover := "title3", "title3_on"
-	if s.vm != nil {
-		if b, h := s.vm.TitleBase(); b != "" {
-			base, hover = b, h
-		}
-	}
-	s.cache.Get(base)
-	if hover != "" {
-		s.cache.Get(hover)
-	}
 	return s.step, nil
 }
 
 func (s *Session) startGame() (core.Step, error) {
+	step, err, _ := s.startGameAt("START")
+	return step, err
+}
+
+// startGameAt 从 start 脚本的某个“开始”标签进入正篇。
+//
+// 新世代写 START，旧世代（MAIMIKO）写 GAMESTART；同一套代码不能写死标签。
+// 返回 ok=false 表示这个标题按钮不是“开始”（调用方继续按脚本内跳转处理）。
+func (s *Session) startGameAt(key string) (core.Step, error, bool) {
+	if s.vm == nil || s.vm.Current() == nil {
+		return s.step, nil, false
+	}
+	labels := []string{strings.ToUpper(key), "START", "GAMESTART", "OP"}
+	for _, label := range labels {
+		if s.vm.Current().Label(label) < 0 {
+			continue
+		}
+		return s.startGameFrom(label)
+	}
+	return s.step, nil, false
+}
+
+func (s *Session) startGameFrom(label string) (core.Step, error, bool) {
 	s.atTitle = false
 	s.messageVisible = false
 	s.titleMenu = nil
@@ -347,23 +496,26 @@ func (s *Session) startGame() (core.Step, error) {
 	s.titleHover = ""
 	s.hoveredKey = ""
 	s.screen = nil
-	// 标题画面的整屏图（title2/title3）必须从舞台上撤掉：原版进正篇时会
-	// 用 bg 覆盖它，但 start 的 TITLE2 段把 title3 当"整屏图"贴上去之后，
-	// 我们的 SetCG 会把它留在 cg 层，进正篇后仍然盖在背景上。
+	s.screenHover = -1
+	// 标题画面的整屏图（title2/title3/sys_title*）必须从舞台上撤掉：原版进
+	// 正篇时会用 bg 覆盖它，但 start 的 TITLE2 段把它当背景贴上去之后，若
+	// 剧本第一句在载入新背景之前就出现，玩家看到的就是"标题底图 + 剧情文本"。
+	// 这里主动把背景清黑，与打开名字输入框时原版的过渡一致。
+	s.stage.SetBackground("")
 	s.stage.SetCG("")
 	s.stage.ClearChars()
-	// 新游戏走 `start` 脚本，但必须从 START 标签开始，而不是第一条记录：
-	// 第一条记录往前是品牌 logo、警告页与标题菜单（`start` 的 TOP/
-	// TITLE/TITLE2 段），玩家的“開始”按的是 START，那一段负责姓名输入
-	// 与章节初始化（op5/0x14、op5/0x41、sys_name_change）。
+	// 新游戏走 `start` 脚本，但必须从开始标签开始，而不是第一条记录：
+	// 第一条记录往前是品牌 logo、警告页与标题菜单，玩家的“開始”按的是
+	// START/GAMESTART，那一段负责姓名输入与章节初始化。
 	//
 	// 直接从记录 0 跑会先停在标题菜单，看起来像“按了开始又回标题”。
-	if err := s.vm.StartAt(entryStart, "START"); err != nil {
+	if err := s.vm.StartAt(entryStart, label); err != nil {
 		s.lastErr = err.Error()
 		s.step = core.StepFaulted
-		return s.step, err
+		return s.step, err, true
 	}
-	return s.pump(commandBudget)
+	step, err := s.pump(commandBudget)
+	return step, err, true
 }
 
 // Run 推进脚本。
@@ -397,7 +549,11 @@ func (s *Session) Advance() (core.Step, error) {
 		return s.step, nil
 	}
 	// 模态界面/脚本界面开着时不推进剧情（原版的界面是纯模态的）。
-	if s.overlay != overlayNone || s.isScreenStep() {
+	// 这里用 pointerScreenOwns 而不是 isScreenStep：CHARACTER SELECT 与
+	// EXTRA MENU 只有按钮、没有网格单元，isScreenStep 为假，
+	// 宿主一旦触发 advance（自动/跳过/定时推进）就会越过整段界面定义。
+	if s.overlay != overlayNone || s.charaViewActive() ||
+		(s.screen != nil && s.pointerScreenOwns()) {
 		return s.step, nil
 	}
 	// 正文还没逐字显示完：第一次点击要"立刻全显"，而不是直接跳下一句。
@@ -451,6 +607,28 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 			return s.step, err
 		}
 	}
+	// 对话框底部工具条必须优先于脚本界面吃点击：旧世代 MAIMIKO 的
+	// 剧情脚本偶尔会残留 base，若先让 screen 判定，工具条点击会被吞掉。
+	// 条件与 composeMessageWindow 的可见性保持一致：只有对话框真的画出来
+	// （没有模态界面、没有吃掉指针的脚本界面、不是选择肢）才接受工具条点击。
+	if !s.atTitle && s.overlay == overlayNone && !s.charaViewActive() &&
+		s.messageVisible && s.step != core.StepAwaitChoice &&
+		!(s.screen != nil && s.pointerScreenOwns()) && (op == 0 || op == 1 || op == 3) {
+		if index := s.hitToolbar(int(x), int(y)); index >= 0 {
+			if op == 0 {
+				s.hoveredToolbar = index
+				return s.step, nil
+			}
+			s.hoveredToolbar = -1
+			s.toolbarPressed = index
+			s.toolbarPressedAt = time.Now()
+			if s.handleToolbarClick(index) {
+				return s.step, nil
+			}
+		} else if op == 0 && s.hoveredToolbar >= 0 {
+			s.hoveredToolbar = -1
+		}
+	}
 	// 只有"脚本界面真的收进了格子/按钮"时才让它吃点击：标题界面本身也是
 	// 一个 screen（title3 + 四个按钮），但它由标题层/标题菜单处理。
 	if s.screen != nil && !s.atTitle && s.pointerScreenOwns() {
@@ -495,21 +673,6 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		}
 		return s.step, nil
 	}
-	// 对话框底部工具条：先让它吃点击（否则点 SAVE/AUTO 会推进一句）。
-	if op == 0 || op == 1 || op == 3 {
-		if index := s.hitToolbar(int(x), int(y)); index >= 0 {
-			if op == 0 {
-				s.hoveredToolbar = index
-				return s.step, nil
-			}
-			s.hoveredToolbar = -1
-			if s.handleToolbarClick(index) {
-				return s.step, nil
-			}
-		} else if op == 0 && s.hoveredToolbar >= 0 {
-			s.hoveredToolbar = -1
-		}
-	}
 	// 右键/ESC 打开暂停菜单（原版行为），这是最常用的一条入口。
 	if op == 4 {
 		return s.openMenuAndReturn()
@@ -522,10 +685,64 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		s.Hover(x, y)
 		return s.step, nil
 	case 1, 3: // press / tap
+		// 启动器的 logo/警告页是“点击跳过整段开场”，不是每点一下才前进
+		// 一条等待。玩家看到标题图出现前连点几次才有反应，就是这个原因。
+		if s.preTitleIntro() {
+			step, err := s.skipTitleIntro()
+			// 跳过开场后如果这一下正好落在标题按钮上，直接选中它，
+			// 避免玩家为了跳过 logo 又得再点一次。
+			if s.atTitle {
+				if key, ok := s.hitTitle(x, y); ok {
+					return s.SelectTitleItem(key)
+				}
+			}
+			return step, err
+		}
 		return s.Advance()
 	case 4: // 右键
 		return s.rightClick()
 	}
+	return s.step, nil
+}
+
+// preTitleIntro 判断当前是否还在 start 脚本的标题前演出（logo/警告页）。
+//
+// 只有 entryStart（start）脚本、尚未进入剧情、没有文本/界面时才算；
+// open01 之后的剧情等待不能被“点击跳过整段”，否则会漏剧情。
+func (s *Session) preTitleIntro() bool {
+	if s == nil || s.atTitle || s.vm == nil || s.vm.Current() == nil {
+		return false
+	}
+	if s.vm.Current().Name != entryStart || s.screen != nil || s.text != "" {
+		return false
+	}
+	return true
+}
+
+// skipTitleIntro 一次性跑到标题菜单（或第一个真正的剧情停点）。
+//
+// 原版在 logo/警告页点击会直接跳过整段品牌演出；逐条 Advance 会让玩家
+// 以为“主界面按钮点了没反应”。这里只在 entryStart 的标题前演出里使用。
+func (s *Session) skipTitleIntro() (core.Step, error) {
+	for i := 0; i < 256; i++ {
+		step := s.vm.Advance()
+		s.step = s.mapStep(step)
+		s.absorb()
+		if s.nameEntryActive() {
+			s.step = core.StepAwaitName
+		}
+		if s.step == core.StepAwaitTitle || s.step == core.StepAwaitSelect {
+			s.settleTitleState()
+			if s.atTitle {
+				s.step = core.StepAwaitTitle
+			}
+			break
+		}
+		if s.step != core.StepWait && s.step != core.StepContinue {
+			break
+		}
+	}
+	s.dirty = true
 	return s.step, nil
 }
 
@@ -546,11 +763,23 @@ func (s *Session) settleTitleState() {
 		s.titleMenu = nil
 		return
 	}
+	// CHARACTER SELECT（0xb2 + 0x43）没有 Base 也没有网格单元，但它是脚本
+	// 自己开的模态界面，不是标题页：当成标题会把卡片界面的点击交给标题热区，
+	// 玩家点角色等于点了“START”。判据用 screen.Chara.Base。
+	if s.screen != nil && s.screen.Chara.Base != "" {
+		s.atTitle = false
+		s.titleMenu = nil
+		return
+	}
 	base := ""
 	if s.screen != nil {
 		base = strings.ToLower(s.screen.Base)
 	}
-	if s.screen == nil || strings.HasPrefix(base, "title") {
+	// 标题画面的底图名不一定是 "title*"：旧世代写 title3，新世代写
+	// sys_title4 / sys_title8（_system 的 TWB_* 布局）。只认 title* 会把
+	// 新世代从 OMAKE/LOAD 返回标题的停点误判成"剧情界面"，于是画面还是
+	// 标题图、点击却推进了剧本（用户看到的"背景停在主界面，但出现剧情文本"）。
+	if s.screen == nil || isTitleScreenBase(base) || (s.titleBase != "" && base == strings.ToLower(s.titleBase)) {
 		s.atTitle = true
 		s.buildTitleMenu()
 		return
@@ -565,7 +794,20 @@ func (s *Session) pump(budget int) (core.Step, error) {
 	// 还是选项"决定对话框是否可见，用上一次的 step 会让第一句永远不可见。
 	s.step = s.mapStep(step)
 	s.absorb()
-	if s.step == core.StepAwaitTitle {
+	// absorb 里才可能因为加载 sys_name_change 而进入姓名输入态；
+	// mapStep 在 absorb 之前调用，必须再抬一次，否则宿主看到的是
+	// AwaitChoice/剧情文本，姓名框和选项会叠在一起。
+	if s.nameEntryActive() {
+		s.step = core.StepAwaitName
+	}
+	if s.step == core.StepContinue {
+		// Run 用尽预算仍没有停点，通常是脚本里的自跳循环（例如 FAR 的
+		// 調教オンリーモード/未接的 0x4/0x05）。返回等待让宿主保持响应，
+		// 不要在同一次 RPC 里无限重跑把 UI 锁死。
+		s.waitMs = 16
+		s.step = core.StepWait
+	}
+	if s.step == core.StepAwaitTitle || s.step == core.StepAwaitSelect {
 		// 脚本自己弹出了地图/标题菜单（`start` 的 0x82→0x92/0x23→0x10），
 		// 这时“标题态”由脚本驱动，不是宿主的 Start(0)：菜单项从 VM 取，
 		// 点击也回到 VM 的标签。
@@ -574,6 +816,9 @@ func (s *Session) pump(budget int) (core.Step, error) {
 		// 标题按钮：此时不能进标题态，否则宿主的标题层会盖在界面上、标题按钮
 		// 也会被建出来（点一下等于点了标题）。
 		s.settleTitleState()
+		if s.atTitle {
+			s.step = core.StepAwaitTitle
+		}
 	}
 	if s.step == core.StepFaulted {
 		s.lastErr = s.vm.LastError()
@@ -586,6 +831,9 @@ func (s *Session) advanceVM() {
 	step := s.vm.Advance()
 	s.step = s.mapStep(step)
 	s.absorb()
+	if s.nameEntryActive() {
+		s.step = core.StepAwaitName
+	}
 }
 
 // mapStep 把 VM 的停点映射成 core.Step。
@@ -599,7 +847,7 @@ func (s *Session) mapStep(step vm.Step) core.Step {
 	if s.nameEntryActive() {
 		return core.StepAwaitName
 	}
-	if s.waitMs > 0 && step == vm.StepContinue {
+	if step == vm.StepWait || (s.waitMs > 0 && step == vm.StepContinue) {
 		return core.StepWait
 	}
 	// 脚本定义的界面（鉴赏/立绘）由引擎自己画进帧里，宿主不该再弹自己的列表；
@@ -650,8 +898,14 @@ func (s *Session) absorb() {
 						s.unlockScene(current.Name)
 					}
 				} else {
-					s.stage.SetChar(0, op.Name, 0, 0, 1)
+					s.stage.SetChar(0, op.Name, 0, 0, 1, false)
 				}
+			} else if isTitleGraphic(op.Name) {
+				// 标题图必须先判：isScreenGraphic 的 sys_* 前缀会把
+				// sys_title1..9 也命中。若先走界面分支，标题会变成 CG，
+				// 还会被误记进鉴赏解锁集，而 titleBase 永远为空。
+				s.stage.SetBackground(op.Name)
+				s.stage.SetCG("")
 			} else if isScreenGraphic(op.Name) {
 				s.stage.SetCG(op.Name)
 				s.unlockCG(op.Name)
@@ -660,12 +914,6 @@ func (s *Session) absorb() {
 				if strings.EqualFold(op.Name, "sys_name_change") {
 					s.beginNameEntry()
 				}
-			} else if isTitleGraphic(op.Name) {
-				// title2/title3 是标题画面的整屏**背景**，不是覆盖在场景上的 CG。
-				// 归到 CG 层会让它一直压在剧情画面上——从标题点「任務開始」
-				// 或读档后，玩家看到的是"标题图 + 剧情文本"。
-				s.stage.SetBackground(op.Name)
-				s.stage.SetCG("")
 			} else {
 				s.stage.SetBackground(op.Name)
 				s.stage.SetCG("")
@@ -675,7 +923,7 @@ func (s *Session) absorb() {
 		case 2:
 			// 脚本给的是“相对屏幕中心的偏移”，直接交给 stage 换算，
 			// 不要在这里加 frameHeight/2：stage 的公式已经带了中心线。
-			s.stage.SetChar(op.Slot, op.Name, op.X, op.Y, op.Scale)
+			s.stage.SetChar(op.Slot, op.Name, op.X, op.Y, op.Scale, op.XFit)
 		case 3:
 			s.stage.SetCG(op.Name)
 			s.unlockCG(op.Name)
@@ -690,6 +938,13 @@ func (s *Session) absorb() {
 			s.stage.Fade(op.Color, 0)
 		case 5:
 			s.stage.SetFilter(op.Name)
+		case 13:
+			// 旧世代（MAIMIKO）的多部件立绘：0x50/51 给出一组部件名，
+			// stage 按各部件 GRD 的虚拟屏幕坐标拼合。
+			s.stage.SetCharParts(0, op.Names, 0, 0, 1)
+		case 14:
+			// 0x46 单独载入的立绘部件：原引擎先缓存，等 0x50/51 再组装。
+			// 这里不做任何事，保留命令语义但不产生中间帧。
 		case 6, 10:
 			// 情欲导航与未知命令：只记日志，不改变画面。
 		}
@@ -699,17 +954,22 @@ func (s *Session) absorb() {
 	}
 	if speaker := s.vm.Speaker(); speaker != "" || s.vm.Text() != "" {
 		text := s.vm.Text()
+		// 稳定已读键（脚本名#记录号）；即使同一句在选项/自动播放的
+		// 多次 absorb 里重复读取也保持不变。
+		key := s.vm.TextKey()
 		// 换句才重置逐字进度与已读标记：同一句在选项/自动播放的多次 absorb 里
 		// 会反复读到，每次都重置会让正文永远停在第一个字；每次都重读
 		// IsRead 则会在"刚标记已读"之后把同一句判成已读（整屏文字变黄）。
-		if text != s.text || speaker != s.speaker {
+		if text != s.text || speaker != s.speaker || key != s.lastTextKey {
+			s.lastTextKey = key
 			s.revealedText = ""
 			s.revealAt = time.Time{}
 			s.revealRunes = 0
 			s.revealDone = false
 			// 原版"未読"指的是"这句在显示之前没读过"。判定必须在 MarkRead 之前，
-			// 而且只在换句时做一次。
-			s.lastMessageWasRead = s.vm.IsRead(speaker, text)
+			// 而且只在换句时做一次。优先用 script#record 的稳定键；旧版
+			// kizuna-readmarks.txt 里还是 speaker/text 指纹，作为兼容回退。
+			s.lastMessageWasRead = s.vm.IsReadKey(key)
 			s.messageUnread = !s.lastMessageWasRead
 			if s.step == core.StepAwaitInput {
 				s.pushBacklog(speaker, text)
@@ -717,9 +977,14 @@ func (s *Session) absorb() {
 		}
 		s.speaker = speaker
 		s.text = text
+		// 语音资源名要单独记：工具条的 VOICE 按钮重播当前句用它，
+		// 而 VM 的音频已经在本步 drain 掉了。
+		s.voice = s.vm.Voice()
 		s.messageVisible = s.step == core.StepAwaitInput || s.step == core.StepAwaitChoice
 		if s.step == core.StepAwaitInput && !s.lastMessageWasRead {
-			s.vm.MarkRead(speaker, text)
+			s.vm.MarkReadKey(key)
+			// 同步进全局已读表：下次开新游戏/二周目，SKIP 才能越过这句。
+			s.markReadKey(key)
 		}
 	} else if s.step != core.StepAwaitInput {
 		s.messageVisible = false
@@ -742,6 +1007,24 @@ func (s *Session) absorb() {
 		s.requestHost("settings")
 	case req == "gallery":
 		s.requestHost("gallery")
+	case req == "name":
+		if !s.nameEntryActive() {
+			s.beginNameEntry()
+			s.nameEntryNoReplay = true
+			s.vm.ClearHostRequest()
+		}
+	case req == "save":
+		// 旧世代脚本的存档调用（0xA4）：打开引擎自绘的存读档页。
+		// 用 hostRequest 去重，否则每次 pump 都会重复打开同一页。
+		if s.hostRequest != "engine:save" {
+			s.hostRequest = "engine:save"
+			s.openSlotBoard(true)
+		}
+	case req == "load":
+		if s.hostRequest != "engine:load" {
+			s.hostRequest = "engine:load"
+			s.openSlotBoard(false)
+		}
 	case req == "exit":
 		s.requestHost("exit")
 	case strings.HasPrefix(req, "url:"):
@@ -784,7 +1067,18 @@ func (s *Session) applyChoices(items []vm.Choice) {
 // title2、再贴 title3，进正篇时由 bg 记录覆盖；把它们当 CG 留在 cg 层，
 // 剧情里就会一直看到标题图。
 func isTitleGraphic(name string) bool {
-	return strings.HasPrefix(strings.ToLower(name), "title")
+	lower := strings.ToLower(name)
+	// title* 是旧世代标题图；sys_title* 是新世代标题图（配 _system 的
+	// TWB_* 热区）。两者都必须走"换背景"而不是"叠 CG"的路径，否则进正篇
+	// 后标题图会一直留在 cg 层。
+	return strings.HasPrefix(lower, "title") || strings.HasPrefix(lower, "sys_title")
+}
+
+// isTitleScreenBase 判断脚本界面的底图是不是标题页。
+//
+// 只用于 atTitle 判定：鉴赏页的底图是 menu/cgmode/hsmode，不能在这里命中。
+func isTitleScreenBase(lowerBase string) bool {
+	return strings.HasPrefix(lowerBase, "title") || strings.HasPrefix(lowerBase, "sys_title")
 }
 
 // isScreenGraphic 判断名字是不是整屏界面图（菜单/选择底图）。
@@ -802,7 +1096,16 @@ func isScreenGraphic(name string) bool {
 }
 
 // enqueueAudio 把 VM 音频请求物化成宿主事件。
+//
+// 音量在这里乘进事件（而不是交给宿主），因为设置页的三组滑杆直接改的是
+// 引擎侧音量；宿主只按事件里的 volume 混音，两边的口径才一致。
+// 「オートモード中のボイス再生」这一项是两档：ウェイト（等语音播完）与
+// スキップ（跳过语音）。配置里的 SYS_DEF_AUTO_VOICE_CUT=1 对应"スキップ"，
+// 所以 autoVoiceCut=true 且处于 AUTO 时，语音不排进事件队列。
 func (s *Session) enqueueAudio(ev vm.Audio) {
+	if ev.Kind == 2 && s.autoActive && s.autoVoiceCut {
+		return
+	}
 	switch ev.Kind {
 	case 3:
 		s.bgm = ""
@@ -899,7 +1202,7 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 		return false, errNotOpen
 	}
 	buf := unsafe.Slice((*byte)(dst), n)
-	if len(buf) < frameWidth*frameHeight*4 {
+	if len(buf) < s.frameW*s.frameH*4 {
 		return false, fmt.Errorf("tmrhiro: 缓冲不足")
 	}
 	now := time.Now()
@@ -908,9 +1211,12 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	// 这里再兜一层：界面的 Base 不为空就直接画界面，不画标题。
 	// 统一路径：先画场景/标题（都落在同一张舞台画布），再叠界面层。
 	// 标题也算"一层画面"，这样从标题打开的读档页/鉴赏页才能叠在它上面。
-	if s.atTitle && s.screen == nil {
+	// CHARACTER VIEWER 也停在 StepAwaitTitle（脚本 0xe3 之后那条 0x10 是
+	// 「戻る」），但不是标题页：走标题分支会让它的四行列表与立绘全部不画。
+	if s.atTitle && s.screen == nil && !s.charaViewActive() {
 		s.stage.Clear(0, 0, 0, 0xFF)
 		s.composeTitle()
+		s.refreshThumbPreview(now)
 		s.composeOverlay()
 		s.stage.BlitTo(buf)
 	} else {
@@ -933,6 +1239,9 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 		if s.charaViewActive() {
 			s.composeCharaView()
 		}
+		// 界面层（暂停菜单/存读档/设置/回想）之前留一份画面缩略图：
+		// 存档界面的缩略图必须是"剧情画面"，不能是存档界面自己。
+		s.refreshThumbPreview(now)
 		s.composeOverlay()
 		// 界面层画在同一张画布上：必须再拷一次，否则宿主只能看到背景。
 		s.stage.BlitTo(buf)
@@ -1021,7 +1330,12 @@ func (s *Session) Audio() []core.AudioEvent {
 
 // State 返回宿主快照。
 func (s *Session) State() core.State {
-	animating := s.atTitle || s.messageVisible
+	// Animating 决定宿主是否要连续合成。停在等点击时也要为真：
+	// 对话框的催促图标、逐字显示、悬停高亮都只在“重新合成”时才动，
+	// 静止时不合成会让光标图标冻住、点一下才跳一格。
+	// 模态界面（设置/存读档/回想/菜单）同样需要悬停反馈，一并算动画。
+	animating := s.atTitle || s.messageVisible || s.overlay != overlayNone ||
+		s.charaViewActive() || (s.screen != nil && s.pointerScreenOwns())
 	pc := uint32(0)
 	if s.vm != nil {
 		pc = uint32(s.vm.PC())
@@ -1090,14 +1404,15 @@ func (s *Session) Save(slot uint32, title string) error {
 		slot = quickSlot
 	}
 	snap := save.Slot{
-		Title:   firstNonEmpty(title, s.title),
-		SavedAt: save.FormatClock(slot, time.Now()),
-		Summary: joinSpeaker(s.speaker, s.text),
-		Speaker: s.speaker,
-		Text:    s.text,
-		Bgm:     s.bgm,
-		Vars:    s.vm.Vars(),
-		Seen:    s.vm.Seen(),
+		Title:      firstNonEmpty(title, s.title),
+		SavedAt:    save.FormatClock(slot, time.Now()),
+		Summary:    joinSpeaker(s.speaker, s.text),
+		Speaker:    s.speaker,
+		Text:       s.text,
+		Bgm:        s.bgm,
+		Vars:       s.vm.Vars(),
+		StringVars: s.vm.StrVars(),
+		Seen:       s.vm.Seen(),
 	}
 	state := s.vm.SnapshotState()
 	snap.Script = state.Script
@@ -1105,11 +1420,14 @@ func (s *Session) Save(slot uint32, title string) error {
 	snap.CallStack = state.CallStack
 	chars := s.stage.Chars()
 	for i := range chars {
-		if chars[i].Name == "" {
+		// 旧世代（MAIMIKO）的槽位只有 Parts、没有 Name；只判 Name 会把
+		// 人物从存档缩略图/恢复数据里整个丢掉，读档后立绘不见了。
+		if chars[i].Name == "" && len(chars[i].Parts) == 0 {
 			continue
 		}
 		snap.Stage.Chars = append(snap.Stage.Chars, save.CharSlot{
-			Name: chars[i].Name, X: chars[i].X, Y: chars[i].Y, Scale: chars[i].Scale,
+			Name: chars[i].Name, Parts: chars[i].Parts,
+			X: chars[i].X, Y: chars[i].Y, Scale: chars[i].Scale, XFit: chars[i].XFit,
 		})
 	}
 	snap.Stage.Background = s.stage.Background()
@@ -1118,9 +1436,19 @@ func (s *Session) Save(slot uint32, title string) error {
 	if err := s.store.Save(slot, snap); err != nil {
 		return err
 	}
-	// 缩略图：原版存档界面左侧那张 128x72 的画面缩略图。存档时截当前画面，
-	// 按最近邻缩到缩略图尺寸（与原版一样不追求画质）。
-	if img := s.stage.Snapshot(); img != nil {
+	// 存档同时也是“进度检查点”：解锁集在这里落盘，玩家读档/重启后
+	// 図鑑仍然是他看过的那些。
+	s.flushProgress()
+	s.flushReadMarks()
+	// 缩略图：原版存档界面左侧那张 128x72 的画面缩略图。优先用合成时抓的
+	// "界面层之前"的画面；没有时（例如开局第一帧就快存）退回当前画布——
+	// 此时画布上就是剧情画面，一样是对的。
+	//
+	// 不能在存档界面打开后截画布：那样缩略图里是存档界面本身（整片深色），
+	// 玩家看到的就是"存档卡片左边的图片全黑"。
+	if s.thumbPreviewOK {
+		_ = s.store.SaveThumb(slot, s.thumbPreview)
+	} else if img := s.stage.Snapshot(); img != nil {
 		if thumb, ok := shrinkFrame(img, thumbWidth, thumbHeight); ok {
 			_ = s.store.SaveThumb(slot, thumb)
 		}
@@ -1154,7 +1482,17 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.stage.SetCG("")
 	s.stage.ClearChars()
 	s.vm.SetVars(snap.Vars)
+	s.vm.SetStrVars(snap.StringVars)
+	// 已读集合取"存档里的"与"全局已读表"的并集：槽位存档记的是那一周目
+	// 的进度，全局表记的是这台机器上所有读过的句子，两者都该参与跳过判定。
 	s.vm.SetSeen(snap.Seen)
+	if s.readMarks != nil {
+		merged := make([]string, 0, len(s.readMarks))
+		for key := range s.readMarks {
+			merged = append(merged, key)
+		}
+		s.vm.AddSeen(merged)
+	}
 	s.vm.ClearScreen()
 	s.screen = nil
 	if err := s.vm.Restore(vm.Snapshot{
@@ -1169,7 +1507,11 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.stage.SetBackground(snap.Stage.Background)
 	s.stage.SetCG(snap.Stage.CG)
 	for i, char := range snap.Stage.Chars {
-		s.stage.SetChar(i, char.Name, char.X, char.Y, char.Scale)
+		if len(char.Parts) > 0 {
+			s.stage.SetCharParts(i, char.Parts, char.X, char.Y, char.Scale)
+		} else {
+			s.stage.SetChar(i, char.Name, char.X, char.Y, char.Scale, char.XFit)
+		}
 	}
 	s.stage.Fade(snap.Stage.FadeColor, snap.Stage.FadeAlpha)
 	s.speaker = snap.Speaker
@@ -1239,6 +1581,9 @@ func (s *Session) loadConfigs() {
 	if raw := s.set.EntryOrEmpty("_charaview"); len(raw) > 0 {
 		if ini, err := config.ParseIni(raw); err == nil {
 			chara := config.ParseCharaView(ini)
+			if s.ui == nil {
+				s.ui = config.DefaultUI(s.frameW, s.frameH)
+			}
 			s.ui.Chara = chara
 			core.Logf("tmrhiro: 立绘鉴赏器 %d 角色, %d 背景, 列表 (%d,%d)",
 				len(chara.Characters), len(chara.BGList), chara.ListX, chara.ListY)
@@ -1249,6 +1594,22 @@ func (s *Session) loadConfigs() {
 	if raw := s.set.EntryOrEmpty("_var"); len(raw) > 0 {
 		if list, err := config.ParseList(raw); err == nil {
 			s.loadVarTables(list)
+		}
+	} else if raw := s.set.EntryOrEmpty("var"); len(raw) > 0 {
+		// 旧世代（MAIMIKO）的鉴赏名字表叫 var，且不是长度前缀文本，
+		// 而是普通的 Shift-JIS 文本行（[CG]/[HSC] 两节）。
+		lines := strings.Split(strings.ReplaceAll(string(raw), "\r", ""), "\n")
+		s.loadVarTables(lines)
+	}
+	// _vulgarword 是“淫語”词表：设置里「卑語台詞時に色を変更する」打开时，
+	// 正文里出现这些词的那一段改用 VULGAR_WORD_COLOR（本作 ff0000）。
+	if raw := s.set.EntryOrEmpty("_vulgarword"); len(raw) > 0 {
+		if list, err := config.ParseList(raw); err == nil {
+			for _, line := range list {
+				if word := strings.TrimSpace(line); word != "" {
+					s.vulgarWords = append(s.vulgarWords, word)
+				}
+			}
 		}
 	}
 	if s.system != nil {
@@ -1263,7 +1624,20 @@ func (s *Session) loadConfigs() {
 		}
 		s.autoSpeed = s.system.Int("SYSTEM", "SYS_DEF_AUTOSPEED", 6)
 		s.textSpeed = s.system.Int("SYSTEM", "SYS_DEF_TEXTSPEED", 6)
-		s.autoWait = autoDelay(s.autoSpeed)
+		// 10 档换算：SYS_DEF_AUTOSPEED 与本作滑杆的 1..10 相同（1 最慢、10 最快）。
+		// 宿主把 AutoWait 当成 0..100 的“速度值”（越大越快，见 player_notifier 的
+		// _autoDelayMs），所以这里要换算成 0..100：档位 1 → 0，档位 10 → 100。
+		// 直接传 1..10 会被宿主当成“几乎最慢”，改滑杆几乎看不出变化。
+		s.autoWait = autoWaitFromSpeed(s.autoSpeed)
+		// 这五个开关在 _system 里有出厂值（SYS_DEF_*）。不读它们的话，
+		// 首次进入游戏的默认状态与设定页画出来的高亮对不上，玩家会以为
+		// 设置没生效：SYS_DEF_WINDOW_BASE_DRAW=1 时对话框底图必须画出来，
+		// 只读到 0 就只剩文字（“信息框少了阴影”就是这一条）。
+		s.windowBaseDraw = s.system.Int("SYSTEM", "SYS_DEF_WINDOW_BASE_DRAW", 1) != 0
+		s.effects = s.system.Int("SYSTEM", "SYS_DEF_GRAPHIC", 0) != 0
+		s.autoVoiceCut = s.system.Int("SYSTEM", "SYS_DEF_AUTO_VOICE_CUT", 0) != 0
+		s.readColorOn = s.system.Int("SYSTEM", "SYS_DEF_READ_TEXT_COLOR", 0) != 0
+		s.vulgarWord = s.system.Int("SYSTEM", "SYS_DEF_VULGAR_WORD", 0) != 0
 		if v := s.system.Int("SYSTEM", "SYS_DEF_SKIP", 0); v > 0 {
 			s.ceaseSkip = true
 		}
@@ -1289,13 +1663,94 @@ func (s *Session) loadVarTables(list []string) {
 			continue
 		}
 		switch section {
-		case "HCG":
+		case "HCG", "CG":
 			s.cgList = append(s.cgList, line)
-		case "HSC":
+		case "HSC", "SCENE":
 			s.sceneList = append(s.sceneList, line)
 		}
 	}
 	core.Logf("tmrhiro: cg 目录 %d 项, 场景 %d 项", len(s.cgList), len(s.sceneList))
+}
+
+// importOriginalProgress 读原版全局/普通存档并转成引擎状态。
+//
+// 只在文件存在时执行；导入后的槽位是普通 kizuna-save JSON，后续
+// 读写仍走我们自己的格式。原版文件保持原样，方便玩家继续用 PC 版。
+func (s *Session) importOriginalProgress() {
+	g, err := origsave.ReadGlobal(s.dir)
+	if err == nil && g != nil {
+		// 解锁表的顺序就是 _var/var 里的名字顺序（原版按同一次表初始化）。
+		for i, name := range s.cgList {
+			if g.UnlockedCG(i) {
+				s.unlockedCG[name] = true
+			}
+		}
+		for i := range s.sceneList {
+			if g.UnlockedScene(i) {
+				s.unlockedScene[i] = true
+			}
+		}
+	}
+	slots, err := origsave.ScanSlots(s.dir)
+	if err != nil {
+		return
+	}
+	for slot, data := range slots {
+		if s.store.Exists(slot) || data == nil || data.Script == "" {
+			continue
+		}
+		snap := save.Slot{
+			Title:      data.Title,
+			SavedAt:    save.FormatClock(slot, data.SavedAt),
+			Summary:    data.Title,
+			Script:     data.Script,
+			Index:      data.Index,
+			Bgm:        data.BGM,
+			Vars:       data.BanksToTextVars(),
+			StringVars: map[string]string{},
+		}
+		for i := 0; i < len(data.Frames)-1; i++ {
+			snap.CallStack = append(snap.CallStack, fmt.Sprintf("%s:%d", data.Frames[i].Script, data.Frames[i].Record))
+		}
+		for i := 0; i < 12; i++ {
+			name := origsave.CharName(data.Chars[i][:])
+			if name == "" {
+				continue
+			}
+			if i == 11 {
+				if strings.HasPrefix(strings.ToUpper(name), "AC") || strings.HasPrefix(strings.ToUpper(name), "CG") {
+					snap.Stage.CG = name
+				} else {
+					snap.Stage.Background = name
+				}
+				continue
+			}
+			if i >= 4 {
+				continue
+			}
+			x := float32(0)
+			y := float32(0)
+			scale := float32(1)
+			if len(data.Chars[i]) >= 0x3C {
+				x = math.Float32frombits(binary.LittleEndian.Uint32(data.Chars[i][0x24:0x28]))
+				y = math.Float32frombits(binary.LittleEndian.Uint32(data.Chars[i][0x28:0x2C]))
+				scale = math.Float32frombits(binary.LittleEndian.Uint32(data.Chars[i][0x38:0x3C]))
+			}
+			if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+				x = 0
+			}
+			if math.IsNaN(float64(y)) || math.IsInf(float64(y), 0) {
+				y = 0
+			}
+			if scale <= 0 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) {
+				scale = 1
+			}
+			snap.Stage.Chars = append(snap.Stage.Chars, save.CharSlot{Name: name, X: int(x), Y: int(y), Scale: float64(scale)})
+		}
+		if err := s.store.Save(slot, snap); err != nil {
+			core.Logf("tmrhiro: 导入原版槽 %d 失败: %v", slot, err)
+		}
+	}
 }
 
 // loadMacros 读 _filemacro / _charafilemacro。
@@ -1343,6 +1798,9 @@ func (s *Session) loadSettings() {
 		VulgarWord     bool           `json:"vulgar_word"`
 		WindowBaseDraw bool           `json:"window_base_draw"`
 		SystemChoices  map[string]int `json:"system_choices"`
+		// 解锁集（CG 名 / 场景下标），与设置共用一份文件。
+		UnlockedCG    []string `json:"unlocked_cg"`
+		UnlockedScene []int    `json:"unlocked_scene"`
 	}
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		return
@@ -1372,12 +1830,109 @@ func (s *Session) loadSettings() {
 	if stored.SystemChoices != nil {
 		s.systemChoices = stored.SystemChoices
 	}
-	s.autoWait = autoDelay(s.autoSpeed)
+	// 解锁集（MEMORY COMPLETE 与剧情里实际出现的 CG/场景）。
+	// 原版把它写在全局存档里，这里与设置共用一份 JSON。
+	for _, name := range stored.UnlockedCG {
+		if name != "" {
+			s.unlockedCG[name] = true
+		}
+	}
+	for _, index := range stored.UnlockedScene {
+		if index >= 0 && index < len(s.sceneList) {
+			s.unlockedScene[index] = true
+		}
+	}
+	s.autoWait = autoWaitFromSpeed(s.autoSpeed)
 }
 
-// saveSettings 写玩家设置。
-func (s *Session) saveSettings() {
-	stored := map[string]any{
+// loadReadMarks 读全局已读表并装进 VM。
+//
+// 文件格式是"一行一个指纹"（speaker + NUL + 正文）。选择这种格式而不是
+// JSON：一张表在一个周目里会涨到上万条，JSON 的转义与括号会让文件翻倍，
+// 而且这里只需要"读回来时一行一条"。
+func (s *Session) loadReadMarks() {
+	s.readMarks = make(map[string]bool)
+	raw, err := os.ReadFile(s.readMarksPath)
+	if err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSuffix(line, "\r")
+			if line != "" {
+				s.readMarks[line] = true
+			}
+		}
+	}
+	if s.vm != nil && len(s.readMarks) > 0 {
+		keys := make([]string, 0, len(s.readMarks))
+		for key := range s.readMarks {
+			keys = append(keys, key)
+		}
+		s.vm.AddSeen(keys)
+	}
+	core.Logf("tmrhiro: 已读表 %d 条", len(s.readMarks))
+}
+
+// saveReadMarks 写全局已读表。
+func (s *Session) saveReadMarks() {
+	if s.readMarksPath == "" || s.readMarks == nil {
+		return
+	}
+	keys := make([]string, 0, len(s.readMarks))
+	for key := range s.readMarks {
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	_ = core.AtomicWrite(s.readMarksPath, []byte(strings.Join(keys, "\n")))
+}
+
+// markRead 记一句"已读"并入库。
+//
+// 与 VM 的 MarkRead 分开：VM 只管本会话的跳过判定，这里负责原版那张
+// **跨存档、跨周目**的已读表。写盘节流 5 秒（一句一次全表重写太重），
+// Close/Save 会强制刷一次。
+func (s *Session) markRead(speaker, text string) {
+	s.markReadKey(speaker + "\x00" + text)
+}
+
+// markReadKey 用稳定键（脚本名#记录号）写全局已读表。
+func (s *Session) markReadKey(key string) {
+	if s.readMarks == nil {
+		s.readMarks = make(map[string]bool)
+	}
+	if key == "" {
+		return
+	}
+	if s.readMarks[key] {
+		return
+	}
+	s.readMarks[key] = true
+	s.readMarksDirty = true
+	now := time.Now()
+	if now.Sub(s.readMarksAt) < 5*time.Second {
+		return
+	}
+	s.readMarksAt = now
+	s.readMarksDirty = false
+	s.saveReadMarks()
+}
+
+// flushReadMarks 强制把已读表写盘（Close/Save/回标题时调用）。
+func (s *Session) flushReadMarks() {
+	if !s.readMarksDirty {
+		return
+	}
+	s.readMarksDirty = false
+	s.readMarksAt = time.Now()
+	s.saveReadMarks()
+}
+
+// settingsSnapshot 返回玩家设置的 JSON 快照（音量/速度/开关/界面档位）。
+//
+// 单独抽出来是为了让 saveProgress（写 CG/场景解锁集）能"读旧文件 → 合并
+// 本进程的设置 → 整体写回"，不至于把玩家的音量/开关覆盖成默认值。
+func (s *Session) settingsSnapshot() map[string]any {
+	return map[string]any{
 		"bgm":              s.bgmVolume,
 		"se":               s.seVolume,
 		"voice":            s.voiceVolume,
@@ -1391,8 +1946,40 @@ func (s *Session) saveSettings() {
 		"vulgar_word":      s.vulgarWord,
 		"window_base_draw": s.windowBaseDraw,
 		"system_choices":   s.systemChoices,
+		// 解锁集也放在同一份文件里（原版把解锁位写进全局存档，
+		// 这里没有全局存档，就与设置共用一份 JSON）。
+		"unlocked_cg":    s.unlockedCGNames(),
+		"unlocked_scene": s.unlockedSceneIndexes(),
 	}
-	raw, err := json.MarshalIndent(stored, "", "  ")
+}
+
+// unlockedCGNames 返回已解锁的 CG 名（按字母序，便于比对）。
+func (s *Session) unlockedCGNames() []string {
+	out := make([]string, 0, len(s.unlockedCG))
+	for name, on := range s.unlockedCG {
+		if on {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// unlockedSceneIndexes 返回已解锁的场景下标（升序）。
+func (s *Session) unlockedSceneIndexes() []int {
+	out := make([]int, 0, len(s.unlockedScene))
+	for index, on := range s.unlockedScene {
+		if on {
+			out = append(out, index)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+// saveSettings 写玩家设置。
+func (s *Session) saveSettings() {
+	raw, err := json.MarshalIndent(s.settingsSnapshot(), "", "  ")
 	if err != nil {
 		return
 	}
@@ -1402,28 +1989,31 @@ func (s *Session) saveSettings() {
 // SetOption 处理宿主设置项。
 //
 // key 与宿主协议（KzOption）一致：
-//   - 0 showMessageFrame：本作不画消息窗（见 Compose 的注释），忽略；
-//   - 1 skipOverlay：宿主处于跳过状态。原版此时会加速文字并且不停在
-//     已读句上；我们把它翻译成“跳过时不停未读”（与 bishop 的 SkipUnread 同义）；
-//   - 2 autoMode：宿主处于自动播放。不影响引擎逻辑（自动推进由宿主计时）。
+//   - 0 showMessageFrame：本作所有界面都由引擎画，忽略；
+//   - 1 skipOverlay：宿主的 SKIP 状态（只加速逐字显示，不改设置里的开关）；
+//   - 2 autoMode：宿主处于自动播放（只影响逐字速度与确定图标）。
 //
-// 只有真正影响引擎行为的项才落盘，避免每次点 AUTO 都写一次配置。
+// 这三项都不落盘：它们是“本次游玩的临时状态”，把 SKIP 写进设置会让
+// 下次启动就带着跳过。配置只由设置页写。
 func (s *Session) SetOption(key uint32, value bool) {
 	switch key {
 	case 0:
-		// 保留给“引擎自绘消息框”。本品牌由宿主画，收到也什么都不做。
+		// showMessageFrame：本品牌所有界面都由引擎画，宿主这个开关没有意义。
 		return
 	case 1:
-		if s.skipUnread == value {
-			return
-		}
-		s.skipUnread = value
+		// skipOverlay：宿主的 SKIP 状态。它同时影响两项行为：
+		//   - 逐字显示加速（tickReveal 读 skipUnread）；
+		//   - “未読文章もスキップする”关掉时遇到未读句要停。
+		// 原版设置里 S_SKIP 是“跳过时是否连未读也跳”，与宿主 SKIP 状态是
+		// 两件事，不能写进同一个字段：以前这里直接覆盖 skipUnread，
+		// 玩家一开 SKIP 就把设置页的开关也改掉了。
+		s.hostSkip = value
+		return
 	case 2:
 		// AUTO 状态：宿主是推进方，引擎只需要镜像（逐字速度与确定图标受它影响）。
 		s.autoActive = value
 		return
 	}
-	s.saveSettings()
 }
 
 // ---- 标题菜单 ----
@@ -1458,7 +2048,7 @@ func (s *Session) buildTitleMenu() {
 	}
 	for index, button := range buttons {
 		hot := s.titleHotspot(index, vm.TitleButton{Label: button.Label, X: button.X, Y: button.Y, W: button.W, H: button.H})
-		enabled := button.Label != "LOAD" || s.hasSave()
+		enabled := !isLoadKey(button.Label) || s.hasSave()
 		s.titleMenu = append(s.titleMenu, core.TitleMenuItem{
 			Key: button.Label, Label: s.titleLabel(button.Label),
 			X: int32(hot.X), Y: int32(hot.Y),
@@ -1491,25 +2081,31 @@ var titleHotspots = []config.Rect{
 
 // titleHotspotByKey 按标签取标题按钮的矩形（悬停高亮用）。
 func (s *Session) titleHotspotByKey(key string) config.Rect {
-	for index, item := range s.titleMenu {
+	for _, item := range s.titleMenu {
 		if item.Key != key {
 			continue
 		}
-		if index < len(titleHotspots) {
-			return titleHotspots[index]
-		}
+		// 命中矩形来自当前作品的 start 脚本（0x32/0x25/0x23），不能再套
+		// 某一部作品的像素表：五部作品的标题按钮位置完全不同，套错时
+		// 高亮会盖到别的按钮上。
 		return config.Rect{X: int(item.X), Y: int(item.Y), W: int(item.Width), H: int(item.Height)}
 	}
 	return config.Rect{}
 }
 
-// titleHotspot 取第 index 个按钮的矩形；脚本给的按钮数超过实测表时退回
-// 记录里的坐标（至少不会完全点不到）。
+// titleHotspot 取第 index 个按钮的命中矩形。
+//
+// **命中**以脚本 0x23 给的为准（那是原版点击判定用的矩形，例如 START 是
+// 973..1280 x 342..395）；实测像素表（988..1279）只用来裁 title3_on 的
+// 高亮块，两者差约 15px，混用会让“看着按到边缘却没反应”。
 func (s *Session) titleHotspot(index int, button vm.TitleButton) config.Rect {
+	if button.W > 0 && button.H > 0 {
+		return config.Rect{X: button.X, Y: button.Y, W: button.W, H: button.H}
+	}
 	if index >= 0 && index < len(titleHotspots) {
 		return titleHotspots[index]
 	}
-	return config.Rect{X: button.X, Y: button.Y, W: button.W, H: button.H}
+	return config.Rect{}
 }
 
 // titleLabel 把脚本里的标签名翻成界面文字。
@@ -1517,19 +2113,42 @@ func (s *Session) titleHotspot(index int, button vm.TitleButton) config.Rect {
 // 标题底图（title3）上已经画好了“任務開始／任務再開／データ閲覧／終了”
 // 这些字，宿主不需要再画一遍；这里给的是无障碍/键盘导航用的文本。
 func (s *Session) titleLabel(label string) string {
-	switch label {
-	case "START":
+	switch strings.ToUpper(label) {
+	case "START", "GAMESTART":
 		return "任務開始"
-	case "LOAD":
+	case "LOAD", "DATALOAD":
 		return "任務再開"
-	case "OMAKE":
+	case "OMAKE", "EXTRA":
 		return "データ閲覧"
-	case "END":
+	case "END", "GAMEEND":
 		return "終了"
 	case "HOME_PAGE":
 		return "公式サイトへ"
+	case "SYSTEM":
+		return "システム"
+	case "NAME":
+		return "名前変更"
 	}
 	return label
+}
+
+// isStartKey 判断标题项是否进入正篇。TMR-Hiro 旧世代把开始写作
+// GAMESTART，新世代写作 START；宿主传进来的 key 必须两种都认。
+func isStartKey(key string) bool {
+	switch strings.ToUpper(key) {
+	case "START", "GAMESTART", "OP", "OPEN":
+		return true
+	}
+	return false
+}
+
+// isLoadKey 判断标题项是否是“继续游戏”，用于决定按钮是否可用。
+func isLoadKey(key string) bool {
+	switch strings.ToUpper(key) {
+	case "LOAD", "DATALOAD":
+		return true
+	}
+	return false
 }
 
 func (s *Session) hasSave() bool {
@@ -1582,23 +2201,35 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 	// 清空上一次的宿主动作：标题按钮可能连点，宿主靠 serial 去重，
 	// 旧值留着会让“OMAKE 打开鉴赏”被误读成“仍然要打开存档列表”。
 	s.hostRequest = ""
-	switch key {
-	case "START", "start", "op":
+	switch strings.ToUpper(key) {
+	case "START", "GAMESTART", "OP":
 		// 进正篇：不是“脚本内跳转”，而是从 start 脚本重新起跑到 START 标签，
 		// 这样品牌页/警告页/标题的初始化（姓名表、章节号）都会按原版顺序发生。
-		return s.startGame()
-	case "LOAD", "load":
+		//
+		// 旧世代（MAIMIKO）的 START 标签可能叫 GAMESTART/OPEN；startGame
+		// 找不到时会退回脚本自身的标题项跳转，不会把整个引擎判成故障。
+		if step, err, ok := s.startGameAt(key); ok {
+			return step, err
+		}
+	case "LOAD", "DATALOAD":
 		// 读档界面由引擎自绘（sys_load_base + sys_load_button，与 SAVE 同一套
 		// 布局）：原版的读档页就是游戏画面的一部分，交给 Flutter 会丢掉
 		// 缩略图、日期与页签。
 		s.openSlotBoard(false)
 		return s.step, nil
-	case "END", "quit":
+	case "END", "GAMEEND", "QUIT":
 		// 原版的「終了」是弹确认框再退出（不是直接关窗口）。
 		s.overlay = overlayConfirm
 		s.confirm = &confirmState{prompt: "ゲームを終了しますか？", action: "exit"}
 		return s.step, nil
-	case "HOME_PAGE", "home":
+	case "SYSTEM":
+		// 标题的「システム」是环境设置，不是暂停菜单。新世代有 _system
+		// 布局，直接开原版设置页；旧世代（MAIMIKO）用 sys_system01/02
+		// 的整屏图，也由引擎自绘，不能再甩给宿主（否则标题上点 SYSTEM
+		// 要么路由失败、要么跳到一个完全不像原版的 Flutter 页面）。
+		s.openConfig()
+		return s.step, nil
+	case "HOME_PAGE", "HOME":
 		// 公式サイトへ：交给系统浏览器（宿主的 url: 分派）。
 		url := "https://lune-soft.jp/game/20683"
 		if s.system != nil {
@@ -1674,9 +2305,21 @@ func (s *Session) Hover(x, y int32) {
 	if s.atTitle {
 		if key, ok := s.hitTitle(x, y); ok {
 			s.hoveredKey = key
+			// composeScreen 用 screenHover 来裁 BaseOn 高亮；标题热区
+			// 与 screen.Buttons 顺序一致，这里把下标同步过去，否则
+			// 鼠标/触屏在标题上永远看不到高亮帧。
+			s.screenHover = -1
+			buttons := s.vm.ScreenButtons()
+			for i, button := range buttons {
+				if button.Label == key {
+					s.screenHover = i
+					break
+				}
+			}
 			return
 		}
 		s.hoveredKey = ""
+		s.screenHover = -1
 		return
 	}
 	// 剧情里：指针停在顶栏就展开暂停菜单（与右键等价的原版入口）。
@@ -1717,6 +2360,20 @@ func clampUnit(v float64) float64 {
 		return 1
 	}
 	return v
+}
+
+// autoWaitFromSpeed 把 SYS_DEF_AUTOSPEED 的 10 档换算成宿主的 AutoWait 值。
+//
+// 宿主的 AutoWait 是 0..100 的“速度值”（越大越快，见 player_notifier 的
+// _autoDelayMs）。直接传 1..10 会被当成“几乎最慢”，拖滑杆几乎看不出变化。
+func autoWaitFromSpeed(speed int) int {
+	if speed <= 1 {
+		return 0
+	}
+	if speed > 10 {
+		speed = 10
+	}
+	return (speed - 1) * 100 / 9
 }
 
 // autoDelay 把 SYS_DEF_AUTOSPEED（0..10，越大越快）换算成毫秒。
@@ -1787,16 +2444,32 @@ func (s *Session) pointerScreenOwns() bool {
 	// settleTitleState 在 EXTRA MENU 上把 atTitle 置成了 false 之前，
 	// 点击会被标题分支吞掉，于是"データ閲覧点击没反应"。
 	base := strings.ToLower(s.screen.Base)
-	if strings.HasPrefix(base, "title") {
+	if isTitleScreenBase(base) {
 		return false
 	}
 	// 鉴赏/立绘/确认框都有网格单元或 0xc3 的四张图；菜单类页面只有 0x23
 	// 按钮（底图来自 0x92），同样归引擎处理（标题页的底图是 title*，
 	// 且 atTitle 已经把它排除在外）。
-	return len(s.screen.Items) > 0 || s.screen.Graphic.Base != "" ||
+	//
+	// CHARACTER SELECT（op1/0xb2 + 0x43）的底图不在 screen.Base，而在
+	// screen.Chara.Base；只看 Base 会让整张卡片界面没人吃点击，点角色
+	// 等于点画面推进剧情（“出现 CHARACTER SELECT 后就走不下去了”）。
+	if s.screen.Chara.Base != "" && len(s.screen.Buttons) > 0 {
+		return true
+	}
+	// 衬底是 cha_select_base（0x92 也可能给出），同样归引擎。
+	charaBase := strings.ToLower(s.screen.Chara.Base)
+	if strings.HasPrefix(charaBase, "cha_select") {
+		return true
+	}
+	// 任何非标题页、带按钮的脚本界面都必须由引擎吃点击。旧世代
+	// （MAIMIKO）的 EXTRA MENU 底图叫 spmode01a，不带 menu/cgmode 前缀，
+	// 只按底图前缀判断会把 CGMODE/MUSICMODE/SCENEMODE 三个按钮全部漏掉。
+	return len(s.screen.Buttons) > 0 || len(s.screen.Items) > 0 || s.screen.Graphic.Base != "" ||
 		strings.HasPrefix(s.screen.Base, "menu") ||
 		strings.HasPrefix(s.screen.Base, "cgmode") ||
 		strings.HasPrefix(s.screen.Base, "hsmode") ||
+		strings.HasPrefix(s.screen.Base, "musmode") ||
 		strings.HasPrefix(s.screen.Base, "cha_select")
 }
 

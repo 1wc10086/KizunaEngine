@@ -4,6 +4,7 @@ import 'package:kizuna_engine/l10n/app_localizations.dart';
 
 import '../../core/bridge/engine_bridge.dart';
 import 'player_notifier.dart';
+import 'siglus_menu_labels.dart';
 
 /// 主界面菜单项的 key。
 ///
@@ -29,6 +30,38 @@ class TitleKeys {
   static const Set<String> quits = <String>{quit};
 }
 
+
+// Discrete native buttons can be selected by their engine-provided key.
+// Sliders retain coordinate input so dragging still changes the value.
+bool kaguyaTitleAction(TitleMenuItem item) =>
+    item.enabled &&
+    !item.key.startsWith('volume:') &&
+    item.key != 'opacity-level';
+
+class KaguyaTitleButton extends StatelessWidget {
+  final VoidCallback onPress;
+  final VoidCallback onSelect;
+  final VoidCallback onCancel;
+
+  const KaguyaTitleButton({
+    super.key,
+    required this.onPress,
+    required this.onSelect,
+    required this.onCancel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (_) => onPress(),
+      onTap: onSelect,
+      onTapCancel: onCancel,
+      child: const SizedBox.expand(),
+    );
+  }
+}
+
 /// 主界面（标题菜单）的交互层。
 ///
 /// 画面本身由引擎合成（title_base + 菜单图），这里只做两件引擎不该做的事：
@@ -42,10 +75,16 @@ class TitleLayer extends ConsumerWidget {
   final PlayerNotifier notifier;
   final VoidCallback onExit;
 
+  /// Native menu renderers own presentation. Kaguya additionally exposes
+  /// discrete button keys, so its transparent regions forward those keys
+  /// while the stage retains coordinate-only interactions.
+  final bool engineDrawn;
+
   const TitleLayer({
     super.key,
     required this.notifier,
     required this.onExit,
+    this.engineDrawn = false,
   });
 
   @override
@@ -53,7 +92,13 @@ class TitleLayer extends ConsumerWidget {
     final menu = ref.watch(playerProvider.select((value) => value.titleMenu));
     final width = ref.watch(playerProvider.select((value) => value.width));
     final height = ref.watch(playerProvider.select((value) => value.height));
-    if (menu.isEmpty || width <= 0 || height <= 0) {
+    // Kaguya hit-tests on the stage, using the same fitted rectangle as
+    // the frame. A second gesture layer can intercept taps in letterboxing.
+    if (notifier.isKaguya ||
+        (engineDrawn && !notifier.isSiglus) ||
+        menu.isEmpty ||
+        width <= 0 ||
+        height <= 0) {
       return const SizedBox.shrink();
     }
     return Positioned.fill(
@@ -67,7 +112,7 @@ class TitleLayer extends ConsumerWidget {
             // 标题按钮图有 2 帧（常态/悬停），高亮由引擎按 HoveredButton 选帧。
             // 舞台层的 moveTo 在标题菜单存在时会被 overlayActive 拦掉，所以这里
             // 直接按画面坐标转发 hover，否则鼠标端永远看不到悬停帧。
-            onHover: (event) {
+            onHover: notifier.isKaguya ? null : (event) {
               final x = (event.localPosition.dx / scale).floor();
               final y = ((event.localPosition.dy - offsetY) / scale).floor();
               if (x < 0 || y < 0 || x >= width || y >= height) {
@@ -78,25 +123,46 @@ class TitleLayer extends ConsumerWidget {
             child: Stack(
               children: <Widget>[
                 for (final item in menu)
-                  if (item.enabled)
+                  if (item.enabled &&
+                      (!notifier.isKaguya || kaguyaTitleAction(item)))
                     Positioned(
                       left: item.x * scale,
                       top: offsetY + item.y * scale,
                       width: item.width * scale,
                       height: item.height * scale,
-                      // 用 Listener 而不是 GestureDetector：播放舞台本身也有一个
-                      // GestureDetector 处理点击推进，父子两个 tap recognizer 会
-                      // 争抢 gesture arena。某些 Flutter 版本上父级 onTapDown 先
-                      // 触发、子级 onTap 被取消，表现就是"标题按钮按了没反应"。
-                      // Listener 直接拿原始指针事件，不参与 arena，保证每次点击
-                      // 都一定送到引擎的标题分派逻辑；舞台层的 tapAt 在标题
-                      // 菜单存在时本来就会提前 return，不会重复处理。
-                      child: Listener(
+                      // Kaguya owns its button art. The transparent tap region
+                      // forwards the key and preserves the native press sprite.
+                      // Other semantic menus retain their existing Listener.
+                      child: notifier.isKaguya
+                          ? KaguyaTitleButton(
+                              onPress: () => notifier.press(
+                                item.x + item.width ~/ 2,
+                                item.y + item.height ~/ 2,
+                              ),
+                              onSelect: () => notifier.selectTitleItem(item.key),
+                              onCancel: notifier.cancelPointerPress,
+                            )
+                          : Listener(
                         behavior: HitTestBehavior.opaque,
                         onPointerUp: (_) => _select(context, item),
                         child: MouseRegion(
                           cursor: SystemMouseCursors.click,
-                          child: const SizedBox.expand(),
+                          child: notifier.isSiglus
+                              ? Material(
+                                  color: Theme.of(context).colorScheme.surface,
+                                  shape: const StadiumBorder(),
+                                  child: Center(
+                                    child: FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Text(siglusSystemMenuButton(
+                                        AppLocalizations.of(context),
+                                        item.key,
+                                        item.label,
+                                      )),
+                                    ),
+                                  ),
+                                )
+                              : const SizedBox.expand(),
                         ),
                       ),
                     ),
@@ -111,7 +177,7 @@ class TitleLayer extends ConsumerWidget {
   Future<void> _select(BuildContext context, TitleMenuItem item) async {
     // 退出要先确认：两款引擎的“退出”标签不同（quit / END），
     // 统一由 TitleKeys.quits 判定。
-    if (TitleKeys.quits.contains(item.key)) {
+    if (!notifier.isSiglus && TitleKeys.quits.contains(item.key)) {
       await _confirmQuit(context);
       return;
     }

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../../../core/widgets/kizuna_cookie_icon.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:kizuna_engine/l10n/app_localizations.dart';
@@ -8,12 +9,11 @@ import 'package:m3e_core/m3e_core.dart';
 
 import '../../../core/bridge/engine_bridge.dart';
 import '../../../core/layout/shell_chrome.dart';
-import '../../../core/widgets/game_root_dialog.dart';
 import '../../../core/widgets/kizuna_loading.dart';
 import '../../../core/widgets/snowfall_overlay.dart';
-import '../../settings/viewmodel/settings_notifier.dart';
 import '../viewmodel/library_notifier.dart';
-import 'game_card.dart';
+import 'animated_game_grid.dart';
+import 'recent_games_strip.dart';
 
 /// 游戏库：顶部搜索条 + 游戏卡片列表。
 ///
@@ -60,6 +60,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
   /// 那段时间里卡片已经渲染就会出现"指示器还没消失、卡片已出现"的叠影。
   /// 所以这里等退场动画结束后再放行结果。
   bool _resultsVisible = true;
+  // 扫描期间保留上次显示的结果，待新快照到达后再让网格比较目录身份。
+  List<ScanEntry> _displayedEntries = const [];
   Timer? _resultsRevealTimer;
 
   @override
@@ -149,27 +151,25 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     }
   }
 
-  Future<void> _editRoot(String initial) async {
-    final value = await showGameRootDialog(context, initial: initial);
-    if (value == null || !mounted) {
-      return;
-    }
-    // 只写设置：LibraryNotifier.build 里 watch 了 gameRootProvider，
-    // 根目录一变它自己就会重扫。这里再 invalidate 一次只会多扫一遍。
-    await ref.read(appSettingsProvider.notifier).setGameRoot(value);
-  }
-
   @override
   Widget build(BuildContext context) {
     final AppLocalizations l10n = AppLocalizations.of(context);
     final String root = ref.watch(gameRootProvider);
     final AsyncValue<List<ScanEntry>> games = ref.watch(filteredLibraryProvider);
     final bool isEmptyLibrary = ref.watch(
-      libraryProvider.select(
+      visibleLibraryProvider.select(
         (value) => (value.value ?? const <ScanEntry>[]).isEmpty,
       ),
     );
     final bool busy = ref.watch(librarySearchBusyProvider);
+    final bool scanning = ref.watch(libraryProvider).isLoading;
+    if (root.isEmpty) {
+      _displayedEntries = const [];
+    } else if (games.hasValue) {
+      _displayedEntries = games.requireValue;
+    } else if (games.hasError) {
+      _displayedEntries = const [];
+    }
     // 指示器与结果不能叠：busy 期间 + 指示器退场期间都先把结果藏起来。
     ref.listen<bool>(librarySearchBusyProvider, (previous, next) {
       _handleSearchBusyChanged(next);
@@ -187,8 +187,15 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           height: kToolbarHeight + MediaQuery.paddingOf(context).top,
           child: const SnowfallOverlay(),
         ),
-        title: Text(l10n.navGames),
+        title: Text(l10n.appName),
         actions: <Widget>[
+          // 创建快捷方式的入口：常驻不折叠（搜索按钮要等搜索条折叠才浮出，
+          // 这个入口任何时候都要找得到，所以不跟折叠进度绑定）。
+          IconButton(
+            tooltip: l10n.shortcutTitle,
+            icon: const Icon(Icons.create_outlined),
+            onPressed: () => context.push('/create-shortcut'),
+          ),
           _AnimatedSearchAction(
             collapse: _collapse,
             tooltip: l10n.librarySearch,
@@ -210,6 +217,15 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               delegate: _SearchHeaderDelegate(
                 extent: _searchHeaderExtent,
                 child: _buildSearchBar(l10n),
+              ),
+            ),
+            // 搜索条下方的最近游玩行：固定高度钉住（不随滚动折叠），
+            // 与搜索条一起常驻。72 = 卡片上下边距 12 + 卡片内容 48 + 内边距 12。
+            SliverPersistentHeader(
+              pinned: true,
+              delegate: _FixedExtentHeaderDelegate(
+                extent: 72,
+                child: const RecentGamesStrip(),
               ),
             ),
             ..._contentSlivers(
@@ -255,6 +271,13 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                     physics: const AlwaysScrollableScrollPhysics(),
                     slivers: slivers,
                   ),
+                ),
+              ),
+              Positioned(
+                top: 8, right: 14,
+                child: _LibraryLoadingCard(
+                  busy: scanning,
+                  label: "${l10n.commonLoading}...",
                 ),
               ),
               _SearchOutputIndicator(
@@ -312,18 +335,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       isEmptyLibrary: isEmptyLibrary,
       resultsHidden: resultsHidden,
     );
-    if (!resultsHidden) {
-      return slivers;
-    }
-    // 搜索加载中（含指示器退场动画）：内容照常构建但整体透明。
-    //
-    // 这里没有直接不挂 sliver，而是 SliverOpacity(0) 保留布局：
-    // 1) 滚动位置不会因为内容突然变短而被拉回顶部，搜索条的折叠状态不会跳；
-    // 2) 手势仍落在原列表上，隐藏期间不会误触卡片（卡片自己再套了
-    //    IgnorePointer），也不会出现"透明但可点"的问题。
-    return <Widget>[
-      for (final Widget sliver in slivers)
-        SliverOpacity(opacity: 0, sliver: sliver),
+    // 始终保留同一层 sliver 包装，搜索显隐时网格的动画状态不会被销毁。
+    return [
+      for (final sliver in slivers)
+        SliverOpacity(opacity: resultsHidden ? 0 : 1, sliver: sliver),
     ];
   }
 
@@ -334,85 +349,62 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     required bool isEmptyLibrary,
     required bool resultsHidden,
   }) {
+    final grid = SliverPadding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+      sliver: AnimatedGameGrid(
+        entries: _displayedEntries,
+        interactionsEnabled: !resultsHidden && root.isNotEmpty,
+        gridDelegate: gameGridDelegateForWidth(
+          MediaQuery.sizeOf(context).width,
+        ),
+      ),
+    );
     if (root.isEmpty) {
-      return <Widget>[
+      return [
+        grid,
         SliverFillRemaining(
           hasScrollBody: false,
-          child: _RootEmptyView(
-            onSet: () {
-              unawaited(_editRoot(root));
-            },
-          ),
+          child: _RootEmptyView(onSet: () => context.push('/game-directories')),
         ),
       ];
     }
-    return games.when(
-      loading: () => <Widget>[
-        SliverFillRemaining(
-          hasScrollBody: false,
-          child: Center(
-            child: KizunaLoadingIndicator(
-              semanticsLabel: l10n.commonLoading,
+    if (_displayedEntries.isNotEmpty) return [grid];
+    return [
+      grid,
+      ...games.when(
+        skipLoadingOnReload: true,
+        loading: () => [
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(child: KizunaLoadingIndicator(semanticsLabel: l10n.commonLoading)),
+          ),
+        ],
+        error: (error, stackTrace) => [
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: _ErrorView(
+              message: '${l10n.commonError}: $error',
+              onRetry: () => ref.invalidate(libraryProvider),
             ),
           ),
-        ),
-      ],
-      error: (error, stackTrace) => <Widget>[
-        SliverFillRemaining(
-          hasScrollBody: false,
-          child: _ErrorView(
-            message: '${l10n.commonError}: $error',
-            onRetry: () => ref.invalidate(libraryProvider),
-          ),
-        ),
-      ],
-      data: (entries) {
-        if (isEmptyLibrary) {
-          return <Widget>[
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Center(child: Text(l10n.libraryNoGames)),
-            ),
-          ];
-        }
-        if (entries.isEmpty) {
-          return <Widget>[
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Center(child: Text(l10n.libraryNoMatch)),
-            ),
-          ];
-        }
-        return <Widget>[
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-            sliver: SliverList(
-              delegate: SliverChildBuilderDelegate(
-                (BuildContext context, int index) {
-                  final ScanEntry entry = entries[index];
-                  return IgnorePointer(
-                    ignoring: resultsHidden,
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: GameCard(
-                        entry: entry,
-                        onTap: () {
-                          context.push(
-                            '/player/${Uri.encodeComponent(entry.directory)}',
-                            extra: entry,
-                          );
-                        },
-                      ),
-                    ),
-                  );
-                },
-                childCount: entries.length,
-              ),
+        ],
+        data: (_) => [
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                KizunaCookieIcon(
+                  icon: isEmptyLibrary ? Icons.sports_esports_outlined : Icons.search_off,
+                  size: 64, iconSize: 32,
+                ),
+                const SizedBox(height: 16),
+                Text(isEmptyLibrary ? l10n.libraryNoGames : l10n.libraryNoMatch),
+              ]),
             ),
           ),
-        ];
-      },
-    );
+        ],
+      ),
+    ];
   }
 }
 
@@ -576,6 +568,37 @@ class _SearchHeaderDelegate extends SliverPersistentHeaderDelegate {
   }
 }
 
+/// 固定高度的 pinned 头（最近游玩行用）。
+///
+/// minExtent 与 maxExtent 相同所以 never 折叠；子内容必须自己给足
+/// 高度（RecentGamesStrip 的卡片边距与内边距合计正好 extent）。
+class _FixedExtentHeaderDelegate extends SliverPersistentHeaderDelegate {
+  _FixedExtentHeaderDelegate({required this.extent, required this.child});
+
+  final double extent;
+  final Widget child;
+
+  @override
+  double get minExtent => extent;
+
+  @override
+  double get maxExtent => extent;
+
+  @override
+  Widget build(
+    BuildContext context,
+    double shrinkOffset,
+    bool overlapsContent,
+  ) {
+    return SizedBox(height: extent, width: double.infinity, child: child);
+  }
+
+  @override
+  bool shouldRebuild(covariant _FixedExtentHeaderDelegate oldDelegate) {
+    return oldDelegate.extent != extent || oldDelegate.child != child;
+  }
+}
+
 class _ErrorView extends StatelessWidget {
   final String message;
   final VoidCallback onRetry;
@@ -610,6 +633,8 @@ class _RootEmptyView extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
+          const KizunaCookieIcon(icon: Icons.sports_esports_outlined, size: 64, iconSize: 32),
+          const SizedBox(height: 16),
           Text(l10n.libraryNoGames),
           const SizedBox(height: 12),
           FilledButton(onPressed: onSet, child: Text(l10n.settingsGameRoot)),
@@ -617,4 +642,141 @@ class _RootEmptyView extends StatelessWidget {
       ),
     );
   }
+}
+
+class _LibraryLoadingCard extends StatefulWidget {
+  const _LibraryLoadingCard({required this.label, required this.busy});
+  final String label;
+  final bool busy;
+
+  @override
+  State<_LibraryLoadingCard> createState() => _LibraryLoadingCardState();
+}
+
+class _LibraryLoadingCardState extends State<_LibraryLoadingCard>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _slide = AnimationController(
+    vsync: this, duration: const Duration(milliseconds: 250),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    // 首次进入时如果扫描已经开始，也必须从屏幕外滑入。
+    if (widget.busy) _slide.forward();
+  }
+
+  @override
+  void didUpdateWidget(covariant _LibraryLoadingCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.busy == widget.busy) return;
+    if (widget.busy) {
+      _slide.forward();
+    } else {
+      _slide.reverse();
+    }
+  }
+
+  @override
+  void dispose() {
+    _slide.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return IgnorePointer(
+      child: AnimatedBuilder(
+        animation: _slide,
+        builder: (context, child) {
+          if (_slide.isDismissed) return const SizedBox.shrink();
+          final progress = Curves.easeInOut.transform(_slide.value);
+          // 额外 0.2 倍宽度用于越过右边距，退出时完全移出屏幕。
+          return FractionalTranslation(
+            translation: Offset(1.2 * (1 - progress), 0),
+            child: child!,
+          );
+        },
+        child: SizedBox(
+          height: 54,
+          child: Material(
+            elevation: 3,
+            color: theme.colorScheme.surfaceContainer,
+            surfaceTintColor: theme.colorScheme.surfaceTint,
+            shape: const RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.all(Radius.circular(14)),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Text(widget.label, style: theme.textTheme.labelLarge?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant)),
+                const SizedBox(width: 12),
+                const SizedBox(width: 32, height: 32, child: _ScanLoadingShape()),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// FlClash 的加载卡片使用旋转并改变尖角数量的星形进度图案。
+class _ScanLoadingShape extends StatefulWidget {
+  const _ScanLoadingShape();
+  @override
+  State<_ScanLoadingShape> createState() => _ScanLoadingShapeState();
+}
+
+class _ScanLoadingShapeState extends State<_ScanLoadingShape>
+    with TickerProviderStateMixin {
+  late final AnimationController _rotation = AnimationController(
+    vsync: this, duration: const Duration(seconds: 3))..repeat();
+  late final AnimationController _points = AnimationController(
+    vsync: this, duration: const Duration(seconds: 1))..repeat(reverse: true);
+
+  @override
+  void dispose() {
+    _rotation.dispose();
+    _points.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = Theme.of(context).colorScheme.primary;
+    return RepaintBoundary(
+      child: RotationTransition(
+        turns: _rotation,
+        child: AnimatedBuilder(
+          animation: _points,
+          builder: (context, _) => CustomPaint(
+            painter: _ScanLoadingPainter(
+              3 + 6 * Curves.easeInOut.transform(_points.value), color),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ScanLoadingPainter extends CustomPainter {
+  const _ScanLoadingPainter(this.points, this.color);
+  final double points;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final shape = StarBorder(
+      points: points, innerRadiusRatio: .8,
+      pointRounding: .5, valleyRounding: .1, squash: .5,
+    );
+    canvas.drawPath(shape.getOuterPath(Offset.zero & size), Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(_ScanLoadingPainter oldDelegate) =>
+      oldDelegate.points != points || oldDelegate.color != color;
 }

@@ -26,6 +26,13 @@ const (
 	StepAwaitInput
 	StepAwaitChoice
 	StepAwaitTitle
+	// StepWait 是脚本的定时等待（op5/0x82）。
+	//
+	// 原引擎在等待期间继续渲染但**不执行下一条指令**；宿主按 WaitMs 到点后
+	// 再调 Advance/Run。以前 Run 只看 StepContinue，等待记录只把 waitMs
+	// 写进状态就继续往下跑，整段 logo/警告/淡入的时间轴被瞬间跳过，而且
+	// 一次 RPC 会连续加载几十张图，玩家点开始后要等好几秒才有响应。
+	StepWait
 	StepFinished
 )
 
@@ -54,6 +61,10 @@ type ImageOp struct {
 	Alpha int
 	Color string
 	Names []string
+	// XFit 表示 X 是虚拟画布坐标（脚本单人时的 /x/ 字段），stage 要按
+	// “虚拟屏幕 → 画面”的倍率缩放后再用；false 时 X 是屏幕像素偏移
+	// （多人自动站位与界面图）。
+	XFit bool
 }
 
 // TitleButton 是地图/菜单里的一个按钮。
@@ -69,6 +80,9 @@ type Loader func(name string) ([]byte, error)
 // VM 是执行器。
 type VM struct {
 	loader Loader
+	// frameW/frameH 是本作原始画布尺寸，旧世代文本菜单的 0..600 坐标
+	// 要按它换算；新世代由 0x92/0x23 直接给出 1280x720 坐标，不使用。
+	frameW, frameH int
 
 	current *script.Script
 	pc      int
@@ -81,6 +95,12 @@ type VM struct {
 	strVars map[string]string
 	// seen 是已读文本指纹（“跳过未读”用）。
 	seen map[string]bool
+	// textKey 是当前对白在原脚本里的稳定键（脚本名#记录号）。
+	// 原版把已读位写在“场景 ID + 行号”的位图里；用 speaker/text 指纹
+	// 会把不同场景里的同一句话误判成已读（信息框随机变黄）。
+	textKey string
+	// nameFields 是姓名输入要填的字段数（默认 1；op0/0x41 会把它改成 2）。
+	nameFields int
 	// finished 表示栈空且当前脚本执行完。
 	finished bool
 
@@ -133,9 +153,21 @@ func New(loader Loader, entry string) *VM {
 	return &VM{
 		loader:  loader,
 		entry:   entry,
+		frameW:  1280,
+		frameH:  720,
 		vars:    make(map[string]int32),
 		strVars: make(map[string]string),
 		seen:    make(map[string]bool),
+	}
+}
+
+// SetFrameSize 设置本作的原始画布尺寸（旧世代文本菜单换算用）。
+func (v *VM) SetFrameSize(width, height int) {
+	if width > 0 {
+		v.frameW = width
+	}
+	if height > 0 {
+		v.frameH = height
 	}
 }
 
@@ -154,6 +186,9 @@ func (v *VM) Speaker() string { return v.speaker }
 // Text 返回当前正文。
 func (v *VM) Text() string { return v.text }
 
+// Voice 返回当前这句的语音资源名（重播按钮用）。
+func (v *VM) Voice() string { return v.voice }
+
 // Title 返回脚本标题。
 func (v *VM) Title() string { return v.title }
 
@@ -165,6 +200,10 @@ func (v *VM) ChapterID() int { return v.chapterID }
 
 // HostRequest 返回宿主动作请求。
 func (v *VM) HostRequest() string { return v.hostRequest }
+
+// ClearHostRequest 消费掉一次宿主动作。姓名输入这种“一次性模态”
+// 必须在打开后清掉，否则下一次 pump 会再次打开同一个对话框。
+func (v *VM) ClearHostRequest() { v.hostRequest = "" }
 
 // WaitMs 返回本步的等待时长。
 func (v *VM) WaitMs() int { return v.waitMs }
@@ -229,6 +268,7 @@ func (v *VM) TitleSelect(label string) Step {
 	// "上一页还 filled"判定顶掉（见 execFlow 的 0x0000）。
 	v.pc = target
 	v.step = StepContinue
+	v.waitMs = 0
 	// 清掉上一张界面的按钮/单元，但保留底图：鉴赏的每一页只有"0xc3 + 0x64"，
 	// 没有新的 0x82/0x92；底图由 0xc3 覆盖（见 applyPageGraphic）。
 	// 标题的底图也会被 0xc3 覆盖，因此不会串页。
@@ -273,11 +313,60 @@ func (v *VM) SetSeen(keys []string) {
 	}
 }
 
+// AddSeen 追加已读指纹（全局已读表 + 存档里的已读集合并用）。
+func (v *VM) AddSeen(keys []string) {
+	if v == nil || len(keys) == 0 {
+		return
+	}
+	if v.seen == nil {
+		v.seen = make(map[string]bool, len(keys))
+	}
+	for _, key := range keys {
+		if key != "" {
+			v.seen[key] = true
+		}
+	}
+}
+
 // MarkRead 标记一句已读。
 func (v *VM) MarkRead(speaker, text string) { v.seen[readKey(speaker, text)] = true }
 
 // IsRead 报告一句是否已读。
 func (v *VM) IsRead(speaker, text string) bool { return v.seen[readKey(speaker, text)] }
+
+// TextKey 返回当前对白的脚本名#记录号（已读判定用）。
+func (v *VM) TextKey() string { return v.textKey }
+
+// IsReadKey 按键判断已读。
+func (v *VM) IsReadKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	if v.seen == nil {
+		return false
+	}
+	return v.seen[key]
+}
+
+// MarkReadKey 按键标记已读。
+func (v *VM) MarkReadKey(key string) {
+	if key == "" {
+		return
+	}
+	if v.seen == nil {
+		v.seen = make(map[string]bool)
+	}
+	v.seen[key] = true
+}
+
+// setTextKey 记录当前记录在原脚本里的稳定键。Replay 时 pc 会先退一格，
+// 所以用 pc-1 仍能拿到同一条文本记录。
+func (v *VM) setTextKey() {
+	if v.current == nil || v.pc <= 0 {
+		return
+	}
+	v.textKey = fmt.Sprintf("%s#%d", v.current.Name, v.pc-1)
+}
 
 func readKey(speaker, text string) string { return speaker + "\x00" + text }
 
@@ -315,6 +404,7 @@ func (v *VM) Start(entry string) error {
 	// 进正篇后 vm.screen 若还留着，session 会把它当"当前界面"继续画，
 	// 玩家看到的仍是标题底图（点 START 像没反应）。
 	v.screen = nil
+	v.screenFilled = false
 	v.mapMenu = false
 	v.titleBase, v.titleBaseOn = "", ""
 	v.titleButtons = nil
@@ -413,8 +503,10 @@ func (v *VM) Choose(index int) Step {
 		return v.step
 	}
 	label := v.choices[index].Label
+	savedChoices := append([]Choice(nil), v.choices...)
 	v.choices = nil
 	v.clearStep()
+	v.waitMs = 0
 	v.step = StepContinue
 	if v.current != nil {
 		if target := v.current.Label(label); target >= 0 {
@@ -422,9 +514,17 @@ func (v *VM) Choose(index int) Step {
 			return v.Run(0)
 		}
 	}
-	// 选项目标不在本脚本里：当作换脚本调用。
+	// 选项目标不在本脚本里：先按“换脚本调用”尝试；失败时保持选项状态，
+	// 绝不把 step 设成 Finished——数据里确实有 `KIKANAI` 这种标签拼错，
+	// 原版只是跳不过去，移植版不能让整局游戏直接结束。
+	if label == "KIKANAI" && v.current.Label("IKANAI") >= 0 {
+		v.pc = v.current.Label("IKANAI")
+		return v.Run(0)
+	}
 	if err := v.enter(label, 0); err != nil {
-		v.step = StepFinished
+		v.lastErr = err.Error()
+		v.choices = savedChoices
+		v.step = StepAwaitChoice
 		return v.step
 	}
 	return v.Run(0)
@@ -436,6 +536,7 @@ func (v *VM) clearStep() {
 	v.voice = ""
 	v.choices = nil
 	v.waitMs = 0
+	v.textKey = ""
 }
 
 func (v *VM) finish() {
@@ -451,11 +552,23 @@ func (v *VM) pop() bool {
 	v.stack = v.stack[:len(v.stack)-1]
 	v.current = top.script
 	v.pc = top.pc
+	// 被调用脚本的界面定义不能带到调用者：否则调用者下一条
+	// `01 01 TITLECALL` 会被当成旧界面的默认项吞掉。
+	v.screenFilled = false
+	v.mapMenu = false
+	v.waitMs = 0
+	v.step = StepContinue
 	return true
 }
 
 // exec 执行一条记录。
 func (v *VM) exec(r *script.Record) {
+	// 旧世代文本 .sct 是单字节命令码，操作数与二进制记录完全不同。
+	// 归一化后的 Op/Arg 只用于搭桥，真正的分派必须看原始 Cmd。
+	if r.Format == script.FormatText {
+		v.execTextRecord(r)
+		return
+	}
 	switch r.Op {
 	case script.OpText:
 		v.execText(r)
@@ -474,14 +587,21 @@ func (v *VM) exec(r *script.Record) {
 
 // execText 处理正文。
 //
-// 四种形态：
+// 子命令（实测语料里的全部取值）：
 //
-//	0x00 旁白      正文
-//	0x20 有人名    名字,正文
-//	0x30 人名+语音 名字,正文,语音资源名
-//	0x60 心声      名字,正文  （显示时加括号，原版是同一套对话框）
+//	0x00 旁白        正文
+//	0x10 旁白+资源   正文,资源名
+//	0x20 有人名      名字,正文
+//	0x30 人名+语音   名字,正文,语音资源名
+//	0x40 有人名      名字,正文（本作是「声」的内心独白）
+//	0x41 姓名输入    额外字段数（见 NameFields）
+//	0x50 有人名      名字,正文
+//	0x60 心声        名字,正文  （显示时加括号，原版是同一套对话框）
+//	0x70 人名+语音   名字,正文,语音资源名
 //
-// 记录 0x05/0x41/0x50 是标记（“本脚本第几章”一类），不改变显示，直接跳过。
+// 0x10/0x40/0x50/0x70 以前都落在 default 里被丢掉：0x10 是"正文+配套资源"、
+// 0x40/0x50 是普通的"名字,正文"、0x70 与 0x30 同形。不接它们，剧本里
+// 每隔几十句就会静默少一句（台词与语音一起消失）。
 func (v *VM) execText(r *script.Record) {
 	switch r.Arg {
 	case 0x0000:
@@ -516,6 +636,7 @@ func (v *VM) execText(r *script.Record) {
 		}
 		v.step = StepAwaitInput
 	case 0x0060:
+		// 心声：显示时整句加括号（原版就是同一套对话框）。
 		fields := script.SplitText(r.Raw, 2)
 		if len(fields) >= 2 {
 			v.speaker, v.text = v.ReplaceVars(strings.TrimSpace(fields[0])), "（"+v.ReplaceVars(fields[1])+"）"
@@ -523,8 +644,73 @@ func (v *VM) execText(r *script.Record) {
 			v.text = v.ReplaceVars(r.Text())
 		}
 		v.step = StepAwaitInput
+	case 0x0010:
+		// `正文,资源名`：资源是这一句配套的图/语音（C01a010600027 这类），
+		// 本作只用到正文。以前整个子命令没接，这几句台词被静默丢掉
+		// （H 场景里会突然"少了一句话"）。
+		fields := script.SplitText(r.Raw, 2)
+		if len(fields) > 0 && strings.TrimSpace(fields[0]) != "" {
+			v.speaker = ""
+			v.text = v.ReplaceVars(fields[0])
+			// 第二个字段是这一句配套的资源名；多数是语音，按 voice 播。
+			if len(fields) >= 2 && strings.TrimSpace(fields[1]) != "" {
+				v.voice = strings.TrimSpace(fields[1])
+				v.audio = append(v.audio, Audio{Kind: 2, Name: v.voice, Volume: 1, Channel: 2})
+			}
+			v.step = StepAwaitInput
+		}
+	case 0x0040, 0x0050:
+		// 与 0x20 同形（`名字,正文`）：0x40 是本作的「声」内心独白，
+		// 0x50 是普通对白。以前没接，这些句子直接不显示。
+		fields := script.SplitText(r.Raw, 3)
+		if len(fields) >= 2 {
+			v.speaker, v.text = v.ReplaceVars(strings.TrimSpace(fields[0])), v.ReplaceVars(fields[1])
+			if r.Arg == 0x0050 && len(fields) >= 3 && strings.TrimSpace(fields[2]) != "" {
+				v.voice = strings.TrimSpace(fields[2])
+				v.audio = append(v.audio, Audio{Kind: 2, Name: v.voice, Volume: 1, Channel: 2})
+			}
+			v.step = StepAwaitInput
+		}
+	case 0x0070:
+		// 与 0x30 同形（`名字,正文,语音`）。
+		fields := script.SplitText(r.Raw, 3)
+		if len(fields) >= 2 {
+			v.speaker = v.ReplaceVars(strings.TrimSpace(fields[0]))
+			v.text = v.ReplaceVars(fields[1])
+			if len(fields) >= 3 {
+				v.voice = strings.TrimSpace(fields[2])
+				if v.voice != "" {
+					v.audio = append(v.audio, Audio{Kind: 2, Name: v.voice, Volume: 1, Channel: 2})
+				}
+			}
+			v.step = StepAwaitInput
+		}
+	case 0x0064:
+		// 纯语音记录（FEMALEWARRIOR）：不改变对话框，只播一条语音。
+		if name := strings.TrimSpace(r.Text()); name != "" {
+			v.audio = append(v.audio, Audio{Kind: 2, Name: name, Volume: 1, Channel: 2})
+		}
+	case 0x0041:
+		// 姓名输入的字段数：`<额外字段数> 00`。
+		//
+		// 这条记录紧跟在 sys_name_change 之后，本作只有教师用到 1（主角名是
+		// "＄α＄β"，姓 + 名两个输入框）；其余作品是 0，只有一个 ＄α。
+		// 以前把它当"标记"直接丢掉，姓名输入永远只写 ＄α，教师的主角名
+		// 在台词里就一直是字面的「＄β」。
+		if len(r.Raw) > 0 {
+			v.nameFields = 1
+			if extra := int(r.Raw[0]); extra > 0 {
+				v.nameFields += extra
+			}
+			if v.nameFields > 5 {
+				v.nameFields = 5
+			}
+		}
 	default:
-		// 0x05/0x41/0x50 等标记：记录一下，不改变停点。
+		// 0x05/0x50 等标记：不改变停点。
+	}
+	if v.text != "" {
+		v.setTextKey()
 	}
 }
 
@@ -565,7 +751,7 @@ func (v *VM) execFlow(r *script.Record) {
 		}
 	case 0x0040: // 条件跳转
 		v.execConditional(r)
-	case 0x0041: // 选项菜单
+	case 0x0041, 0x0061: // 选项菜单（0x61 是同一载荷的旧写法）
 		v.execChoice(r)
 	case 0x0082:
 		// 地图/菜单开始（模态）。每条 0x082 开启一张新地图：清掉上一张的
@@ -576,6 +762,16 @@ func (v *VM) execFlow(r *script.Record) {
 		// 地图定义收尾（那条 0x10）时发生。
 		v.mapMenu = true
 		v.beginScreen()
+	case 0x00a2:
+		// 地图底图/按钮图：`00 00 <n> 00 "base,button,mask"`。
+		// 本作的地图界面以前整页没有底图（0x92 只用于标题），
+		// 玩家进入选关后看到一块黑屏。
+		v.setMapBase(r)
+	case 0x0033:
+		// 地图节点/路线：三种子格式（0x1012 节点、0x0021 路线组、
+		// 0x0010 MANUAL/AUTO）。解析成界面按钮，点击后由 ScreenSelect
+		// 跳到记录末尾的标签。
+		v.addMapDefinition(r)
 	case 0x0092:
 		// 地图底图定义：`00 00 <n> 00 <base>,<hover>`，前 4 字节是层数与
 		// 面板编号；名字从偏移 4 开始（按最后一个逗号拆底图与悬停图）。
@@ -584,7 +780,7 @@ func (v *VM) execFlow(r *script.Record) {
 		// 标题底图只由 title3 这一张决定：本作的标题图名固定是 title3，
 		// 鉴赏/立绘页另有自己的底图（menu/cgmodeNN）。以前这里把任何一张
 		// 界面底图都写成标题底图，进 OMAKE 后标题层会画成"鉴赏的底图"。
-		if v.screen != nil && strings.HasPrefix(v.screen.Base, "title") {
+		if v.screen != nil && isTitleName(v.screen.Base) {
 			v.titleBase, v.titleBaseOn = v.screen.Base, v.screen.BaseOn
 		}
 	case 0x0023:
@@ -622,49 +818,65 @@ func (v *VM) execJump(r *script.Record) {
 	if len(payload) < 3 {
 		return
 	}
-	mode := payload[0]
-	flag := payload[1]
+	mode := int(payload[0])
+	flag := int(payload[1])
 	name := strings.TrimSpace(script.DecodeText(payload[2:]))
-	if comma := strings.Index(name, ","); comma >= 0 {
-		name = strings.TrimSpace(name[comma+1:])
-	}
 	if name == "" {
 		return
 	}
-	// 进入正篇是 `01 02 00_00`（mode=1 flag=2 名字=00_00），回标题顶部是
-	// `01 01 TOP`（mode=1 flag=1），所以分派只看 flag。mode 非 0 时原版
-	// 还会带“返回标签”等附加字段，本作没有用到，忽略。
-	_ = mode
-	if (v.mapMenu || v.screenFilled) && flag == 1 && v.step == StepContinue {
-		// 界面定义区间的最后一条跳转是“默认项”，不执行：
-		// 停成界面态等玩家点按钮，点击后由 TitleSelect/ScreenSelect 跳到目标标签。
-		// 这条标签同时是界面的“取消/返回”（点击空白处或按 ESC 时用）。
-		//
-		// 注意不能只看 mapMenu：鉴赏的每一页（CGMODE01..）都是"若干 0xc3/0x64
-		// + 这条 0x10"的独立段落，页面之间没有新的 0x82，只能靠 screenFilled
-		// 判定"这一段是界面定义"，否则 0x10 会被执行成"跳回本页开头"。
+	// mode=2/flag=2 是“调用脚本并跳到该脚本的标签”，写法是
+	// `script,label`（KAZOKUSAIMIN 的 00_25,SCENE01、FEMALEWA 的
+	// eyecatch,EYE_01）。以前把逗号前的部分丢掉，结果去加载 SCENE01
+	// 这个不存在的脚本，整段演出被静默跳过。
+	if mode == 2 && flag == 2 {
+		scriptName := name
+		label := ""
+		if comma := strings.Index(name, ","); comma >= 0 {
+			scriptName = strings.TrimSpace(name[:comma])
+			label = strings.TrimSpace(name[comma+1:])
+		}
+		v.stack = append(v.stack, frame{script: v.current, pc: v.pc})
+		if err := v.enter(scriptName, 0); err != nil {
+			v.pop()
+			v.lastErr = err.Error()
+			return
+		}
+		if label != "" {
+			if target := v.current.Label(label); target >= 0 {
+				v.pc = target
+			}
+		}
+		v.step = StepContinue
+		return
+	}
+	// 界面定义区间的最后一条跳转是“默认项”，不执行：停成界面态，
+	// 点击后由 TitleSelect/ScreenSelect 跳到目标标签。必须要求 screen
+	// 非空：上一段脚本弹栈后 screenFilled 可能还是 true，否则调用者的
+	// `01 01 TITLECALL` 会被误当成旧界面的默认项吞掉。
+	if (v.mapMenu || v.screenFilled) && flag == 1 && v.step == StepContinue && v.screen != nil {
 		v.setScreenDefault(name)
 		v.mapMenu = false
 		v.screenFilled = false
 		v.step = StepAwaitTitle
 		return
 	}
-	if flag == 1 {
-		if v.current != nil {
-			if target := v.current.Label(name); target >= 0 {
-				// 同脚本跳转 = 切页。不能在这里把界面清空：下一个页面的定义段
-				// 只有 0xc3 + 0x64（没有 0x82），清空会让新页面失去底图。
-				// 页面内容由后续记录覆盖（见 setScreenGraphic / addScreenItem）。
-				v.pc = target
-				return
-			}
+	if flag == 1 && v.current != nil {
+		if target := v.current.Label(name); target >= 0 {
+			// 同脚本跳转 = 切页。不能在这里把界面清空：下一个页面的定义段
+			// 只有 0xc3 + 0x64（没有 0x82），清空会让新页面失去底图。
+			v.pc = target
+			v.waitMs = 0
+			return
 		}
-		// 标签不在本脚本：当作调用处理，比静默跳过更容易发现脚本错误。
 	}
+	// 标签不在本脚本：当作调用处理（原引擎同样按脚本名尝试）。
 	v.stack = append(v.stack, frame{script: v.current, pc: v.pc})
 	if err := v.enter(name, 0); err != nil {
 		v.pop()
+		v.lastErr = err.Error()
+		return
 	}
+	v.step = StepContinue
 }
 
 func (v *VM) screenCommand(r *script.Record) {
@@ -677,10 +889,15 @@ func (v *VM) screenCommand(r *script.Record) {
 //
 //	u16 mode, u16 index, u16 expect, u16 flag, 标签名
 //
-// 本作的用法是“路线旗标已置位则跳过整段剧情”，例如
-// `00 04 00 01 | 00 00 00 01 | OPENING`：mode=0x0400（“读档/二周目”），
-// expect=1。变量名取 `$gloNN` 的编号（index 的低字节）。
-// 判不出变量时不跳：宁可让玩家多看一段可选剧情，也不要卡死主线。
+// 三个字段的高半字节才是“数”，低半字节在原版里是类型标记（实测全是 0）。
+// 本作的用法：
+//   - mode 高字节 0x02：路线计数器，`IF mode=0x0200` 是相等比较、
+//     `IF mode=0x0201` 是“大于等于”（05_xx 分支里用它判断五个子场景都走过）；
+//   - mode 高字节 0x04：布尔旗标（“是否已经看过开场”），与 0x0200 是**两组**
+//     不同的变量——同一句脚本里两者并存，混用会让二周目直接跳过 03_00 的
+//     分支判断。
+//
+// 变量名用 vm.varKey(mode, index) 生成；脚本里看不到变量名，只看到编号。
 func (v *VM) execConditional(r *script.Record) {
 	payload := r.Raw
 	if len(payload) <= 8 {
@@ -689,48 +906,134 @@ func (v *VM) execConditional(r *script.Record) {
 	mode := int(payload[0]) | int(payload[1])<<8
 	index := int(payload[2]) | int(payload[3])<<8
 	expect := int(payload[4]) | int(payload[5])<<8
-	label := script.DecodeText(payload[8:])
+	label := strings.TrimSpace(script.DecodeText(payload[8:]))
 	if label == "" {
 		return
 	}
-	key := conditionalKey(mode, index)
+	// `03 02 02 0b` 这类记录的 mode 低字节是**比较运算符**，高字节是
+	// 变量域。以前只把低字节的非零值统统当“大于等于”，3/4/5 会走错
+	// 分支（FEMALEWARRIOR 有 97 条，KAZOKUSAIMIN 22 条）。
+	key := varKey(mode, index)
 	if key == "" {
 		return
 	}
-	if v.vars[key] != int32(expect>>8) {
+	current, ok := v.vars[key]
+	want := int32(expect >> 8)
+	op := mode & 0x00FF
+	match := false
+	switch op {
+	case 0:
+		match = current == want
+	case 1:
+		match = ok && current >= want
+	case 2:
+		match = ok && current > want
+	case 3:
+		match = ok && current <= want
+	case 4:
+		match = ok && current < want
+	case 5:
+		match = ok && current != want
+	default:
+		// 未知运算符不跳：宁可多看一段可选剧情，也不要误跳主线。
+		return
+	}
+	if !match {
 		return
 	}
 	if target := v.current.Label(label); target >= 0 {
 		v.pc = target
+		v.waitMs = 0
+		return
+	}
+	// 数据里有 `LABEL_01` 对 `LABEL01` 的拼写差异：只做这一种前缀容错，
+	// 不做通用模糊匹配，避免把正常标签误命中。
+	alias := strings.ReplaceAll(label, "_", "")
+	if alias != label {
+		if target := v.current.Label(alias); target >= 0 {
+			v.pc = target
+			v.waitMs = 0
+		}
 	}
 }
 
-// conditionalKey 把条件跳转的参数映射到变量名。
+// varCompare 是条件比较的种类。
+type varCompare int
+
+const (
+	// varEqual：`mode & 0xFF == 0`，值相等才跳。
+	varEqual varCompare = iota
+	// varGreaterEqual：`mode & 0xFF == 1`，值大于等于才跳。
+	varGreaterEqual
+)
+
+// varKey 把条件/赋值记录里的 (mode, index) 映射成变量键与比较方式。
 //
-// 只对“$gloNN 已置位”这一种最常见语义建映射：index 的高字节是组号、
-// 低字节是组内编号，与脚本里的 $glo111 这类命名一致。识别不了就返回空串，
-// 由调用方选择不跳。
-func conditionalKey(mode, index int) string {
-	if mode>>8 == 0x04 {
-		// “通关旗标”组：$glo100 系列。
-		return fmt.Sprintf("$glo%d", 100+index>>8)
+// 键里保留 mode 的高字节：`0x0400`（旗标）与 `0x0200`（路线计数）在本作
+// 脚本里指的是**不同的**变量，只按 index 建键会让二周目旗标覆盖路线计数，
+// 03_00 的分支就会选错场景。
+func varKey(mode, index int) string {
+	group := mode >> 8
+	scope := ""
+	switch group {
+	case 1:
+		scope = "sys"
+	case 2:
+		scope = "glo"
+	case 3:
+		scope = "map"
+	case 4:
+		scope = "sta"
+	case 5:
+		scope = "tmp"
+	default:
+		return ""
 	}
-	if mode>>8 == 0x02 {
-		return fmt.Sprintf("$glo%d", index>>8)
+	slot := index >> 8
+	sub := index & 0xFF
+	// index 的低字节是同一槽位内的子索引。原来的 key 只用 slot，会把
+	// (slot11,idx0) 与 (slot11,idx2) 当成同一个变量，发生真实状态串线。
+	return fmt.Sprintf("$%s%d_%d", scope, slot, sub)
+}
+
+// setVarFrom 处理 op5/0x10（变量赋值）。
+//
+// 载荷与条件跳转同一套字段：`u16 mode, u16 index, u16 value, u16 flag`。
+// 本作用它维护路线计数（走过了 03_xx 的哪几个子场景）与“是否看过开场”
+// 旗标——03_00 之后由这些变量决定回到哪个分支，不实现的话每次都会
+// 重新从第一个分支开始，剧情会循环。
+func (v *VM) setVarFrom(r *script.Record) {
+	payload := r.Raw
+	if len(payload) < 6 {
+		return
 	}
-	return ""
+	mode := int(payload[0]) | int(payload[1])<<8
+	index := int(payload[2]) | int(payload[3])<<8
+	value := int(payload[4]) | int(payload[5])<<8
+	key := varKey(mode, index)
+	if key == "" {
+		return
+	}
+	v.vars[key] = int32(value >> 8)
 }
 
 // execChoice 处理选项。
 //
-// 形态：`00 00 <count> <sep> <label?> <text1>,<label1> <text2>,<label2> …`
-// 其中 count 是选项数，条目之间用空格分隔，每条是“文本,跳转标签”。
+// 载荷形态（实测 `00 00 02 20 64…`）：
+//
+//	u8 ×2 保留 / u8 count / 空格 / d<文本>,<标签> / 空格 d<文本>,<标签> …
+//
+// count 在第 3 个字节（下标 2），条目从下标 4 开始（每条以 'd' 打头，
+// 由 splitChoiceItems 去掉）。
 func (v *VM) execChoice(r *script.Record) {
 	payload := r.Raw
 	if len(payload) < 4 {
 		return
 	}
 	count := int(payload[2])
+	if count <= 0 {
+		count = 8
+	}
 	if count > 8 {
 		count = 8
 	}
@@ -788,8 +1091,12 @@ func splitChoiceItems(body string) []string {
 // execImage 处理图像。
 func (v *VM) execImage(r *script.Record) {
 	switch r.Arg {
-	case 0x0000:
+	case 0x0000, 0x0020:
 		// `01 00 <name>`：载图（背景或立绘部件）。
+		//
+		// 0x20 是同一载图命令的另一个子命令（戦乙女 的事件 CG 全走它），
+		// 载荷布局与 0x00 完全一样。以前没接 0x20，那部作品的 H 场景 CG
+		// 根本不显示，画面停在上一个背景。
 		payload := r.Raw
 		if len(payload) < 2 {
 			return
@@ -804,36 +1111,72 @@ func (v *VM) execImage(r *script.Record) {
 		}
 		// fm_ 宏名是立绘；title2 这类是整屏底图。
 		v.images = append(v.images, ImageOp{Kind: 0, Name: name})
-	case 0x0010, 0x0080, 0x0091:
-		// 背景位移：`01 00 01 <name>`；本作只用于淡入同一张图。
+	case 0x0010:
+		// 背景位移：`u16 0, u8 ctrl, <name>`，名字从第 3 字节开始。
+		if len(r.Raw) > 3 {
+			v.images = append(v.images, ImageOp{Kind: 0, Name: strings.TrimSpace(script.DecodeText(r.Raw[3:]))})
+		}
+	case 0x0080:
+		// JUTAIJIMA 的图像几何：6 个 u16 后是名字（偏移 12）。
+		if len(r.Raw) > 12 {
+			v.images = append(v.images, ImageOp{Kind: 0, Name: strings.TrimSpace(script.DecodeText(r.Raw[12:]))})
+		}
+	case 0x0091:
 		fields := script.SplitRaw(r.Raw, 2)
 		if len(fields) >= 2 {
 			v.images = append(v.images, ImageOp{Kind: 0, Name: strings.TrimSpace(fields[1])})
 		}
 	case 0x008C:
 		v.images = append(v.images, ImageOp{Kind: 1})
-	case 0x00BC:
+	case 0x00BC, 0x00AC:
 		v.execCharGroup(r, false)
 	case 0x00CB:
 		v.execCharGroup(r, true)
+	case 0x00C0:
+		// 矩形/缩放图像：21 字节前缀后是名字。
+		if len(r.Raw) > 21 {
+			v.images = append(v.images, ImageOp{Kind: 0, Name: strings.TrimSpace(script.DecodeText(r.Raw[21:]))})
+		}
+	case 0x00C6, 0x0076:
+		// 立绘槽更新：名字分别在偏移 3 / 13。
+		off := 3
+		if r.Arg == 0x0076 {
+			off = 13
+		}
+		if len(r.Raw) > off {
+			name := strings.TrimSpace(script.DecodeText(r.Raw[off:]))
+			if name != "" && name != "-" {
+				v.images = append(v.images, ImageOp{Kind: 2, Name: name, Alpha: 255, Scale: 1})
+			}
+		}
 	case 0x00C8:
 		// 全屏 CG：`01 00 <file>`，下一记录才给名字时由 session 兜底。
 		if len(r.Raw) > 2 {
 			v.images = append(v.images, ImageOp{Kind: 3, Name: strings.TrimSpace(script.DecodeText(r.Raw[2:]))})
 		}
 	case 0x00E6:
-		fields := script.SplitRaw(r.Raw, 2)
-		if len(fields) >= 2 {
-			v.images = append(v.images, ImageOp{Kind: 5, Name: strings.TrimSpace(fields[len(fields)-1])})
+		// 滤镜：26 字节二进制前缀后是滤镜名/角色图名。
+		if len(r.Raw) > 26 {
+			name := strings.TrimSpace(script.DecodeText(r.Raw[26:]))
+			if name != "" && name != "-" && name != "null" {
+				v.images = append(v.images, ImageOp{Kind: 5, Name: name})
+			}
 		}
 	case 0x1009, 0x1019:
-		// 颜色淡入：`FF FF FF 00 0A 00 32 00 64 00`（颜色 + 三档时长）。
-		v.images = append(v.images, ImageOp{Kind: 4, Color: string(r.Raw[:min(3, len(r.Raw))])})
+		// 颜色淡入：`F8 F3 F3 00 0A 00 32 00 64 00`（RGB + 三档时长）。
+		// 之前把原始字节直接当颜色字符串交给 stage.parseColor，parseColor
+		// 只认 6 位十六进制，整段淡入变成黑色遮罩。
+		if len(r.Raw) >= 3 {
+			color := fmt.Sprintf("%02x%02x%02x", r.Raw[0], r.Raw[1], r.Raw[2])
+			v.images = append(v.images, ImageOp{Kind: 4, Color: color})
+		}
 	case 0x10EF:
 		payload := r.Raw
 		if len(payload) > 1 {
 			v.images = append(v.images, ImageOp{Kind: 6, Name: strings.TrimSpace(script.DecodeText(payload[1:]))})
 		}
+	case 0x105F, 0x106F, 0x107F, 0x10A9:
+		// 监视器/触电/震屏等演出开关：不改变剧情流程，先按 no-op。
 	}
 }
 
@@ -858,25 +1201,56 @@ func (v *VM) execCharGroup(r *script.Record, multi bool) {
 		body = body[comma+1:]
 	}
 	parts := strings.Split(body, ",")
-	for i, part := range parts {
+	// 先收集真正有名字的槽位：KAZOKU 用 `,C02a_.../-50/1.0/1.0,-` 这种
+	// “两槽但只有一个角色”的写法，若按 len(parts) 算人数，单人会被当成
+	// 双人挤到左边。名字为 `-` 的占位槽既不清掉前一个角色，也不计数。
+	ops := make([]ImageOp, 0, len(parts))
+	for _, part := range parts {
 		fields := strings.Split(part, "/")
-		if len(fields) == 0 || strings.TrimSpace(fields[0]) == "" {
+		if len(fields) == 0 {
 			continue
 		}
-		// 部件写法是 `name/y/xzoom/yzoom`（原版与 lune2renpy 一致）：
-		// 第二个字段是 y 偏移，三四个字段是缩放。x 由槽位决定——原版把
-		// 单人/双人/三人分别摆在中、左右、左右中（见 slotX）。
-		op := ImageOp{Kind: 2, Name: strings.TrimSpace(fields[0]), Alpha: 255, Scale: 1}
-		if len(fields) >= 4 {
-			op.Y = atoiOr(fields[1], 0)
-			op.Scale = atofOr(fields[2], 1)
-			if sx := atofOr(fields[3], op.Scale); sx != 0 {
+		name := strings.TrimSpace(fields[0])
+		if name == "" || name == "-" {
+			continue
+		}
+		// 立绘字段是 `name/x/scaleX/scaleY`（原版与 lune2renpy 一致）。
+		// 实测 `C01_02_1_0_1_02/-326/0.58/0.58`：-326 是水平偏移，
+		// 两个 0.58 是横/纵缩放。以前把第二个字段当 y、第三个当缩放，
+		// 结果立绘被放到屏幕上方（y=-326），整段剧情看不到人物。
+		op := ImageOp{Kind: 2, Name: name, Alpha: 255, Scale: 1}
+		// /x/ 是原画纸内部的构图偏移，不是屏幕坐标；单人/多人统一在下面
+		// 按槽位摆位。以前把单人 /x/ 直接当屏幕偏移，人物会整体偏左。
+		if len(fields) >= 3 {
+			if sx := atofOr(fields[2], 1); sx > 0 {
 				op.Scale = sx
 			}
 		}
-		op.Slot = i
-		op.X = slotX(len(parts), i)
-		v.images = append(v.images, op)
+		if len(fields) >= 4 {
+			// 纵向缩放与横向缩放不同时，原版按平均或最小缩放取整；
+			// stage 的 CharSlot 只有一个等比 Scale，取横缩放保持脸不变形。
+			if sy := atofOr(fields[3], 1); sy > 0 && op.Scale == 1 {
+				op.Scale = sy
+			}
+		}
+		ops = append(ops, op)
+	}
+	// 0xbc/0xcb 每次携带的是“当前整组立绘”，不是增量：记录里没有槽位号，
+	// 只有人数与名字。因此先清空旧槽位再摆新组，否则从三人对话切回单人
+	// 时，上一场的另外两个人会留在画面上。名字全是 `-` 时也按清空处理。
+	if len(ops) == 0 {
+		v.images = append(v.images, ImageOp{Kind: 1})
+		return
+	}
+	v.images = append(v.images, ImageOp{Kind: 1})
+	for i := range ops {
+		// 站位固定按“有效人数”分配：单人居中、双人左右、三人左中右。
+		// 脚本 /x/ 是原画纸内部的构图量（-230/-261 只差 31px），不能当屏幕
+		// 坐标；单人直接用它会在屏幕左侧，多人会叠在一起。
+		ops[i].X = slotX(len(ops), i)
+		ops[i].XFit = false
+		ops[i].Slot = i
+		v.images = append(v.images, ops[i])
 	}
 }
 
@@ -927,7 +1301,9 @@ func (v *VM) execAudio(r *script.Record) {
 
 	if len(payload) == 0 {
 		// 停止：BGM 通道单独一类，其余停该通道的 SE/语音。
-		if low == 0x10 || r.Arg == 0x0010 {
+		// 0x3048 在 start 里是 logo 前的停 BGM；以前被当成停语音，
+		// 标题曲会在 logo 处继续播。
+		if low == 0x10 || low == 0x48 || r.Arg == 0x0010 {
 			v.audio = append(v.audio, Audio{Kind: 3, Channel: 1})
 			return
 		}
@@ -944,6 +1320,9 @@ func (v *VM) execAudio(r *script.Record) {
 		return strings.TrimSpace(script.DecodeText(payload))
 	}
 
+	loop := low == 0xc2
+	kind := 1
+	nameValue := name()
 	switch low {
 	case 0x00:
 		v.audio = append(v.audio, Audio{Kind: 0, Name: name(), Volume: 1, Loop: true, Channel: 1})
@@ -951,20 +1330,50 @@ func (v *VM) execAudio(r *script.Record) {
 	case 0x20:
 		// `88 13` = 5000ms：声音剩余时长/淡出参数，不单独播放。
 		return
-	case 0x46, 0x64:
-		// 角色名/主题：名牌与主题图形，不是音频。
+	case 0x46:
+		// 角色标题语音（C01a_title/c01_bland）；原版在标题画面播，
+		// 旧代码把它当“主题图形”丢掉，标题处永远没有人物语音。
+		if n := name(); n != "" {
+			v.audio = append(v.audio, Audio{Kind: 2, Name: n, Volume: 1, Channel: 2})
+		}
 		return
+	case 0x64:
+		// 少数作品的“角色音”也走这条低字节；名字以 C/LV 开头时按语音。
+		if n := name(); n != "" && (strings.HasPrefix(n, "C") || strings.HasPrefix(n, "LV")) {
+			v.audio = append(v.audio, Audio{Kind: 2, Name: n, Volume: 1, Channel: 2})
+		}
+		return
+	case 0xA9:
+		// FEMALEWARRIOR 的 LV1_NAMERU 等语音。
+		if n := name(); n != "" && strings.HasPrefix(n, "LV") {
+			kind = 2
+		} else {
+			return
+		}
+	case 0x48:
+		// op3/0x3048：start 里的停 BGM/停全部（空载荷）。
+		if name() == "" {
+			v.audio = append(v.audio, Audio{Kind: 3, Channel: 1})
+			return
+		}
 	}
 	if name() == "" {
 		return
 	}
 	// 0x10c2 / 0x11c2 / 0x12c2 是“循环 SE”，0x1003 / 0x1019 之类是语音。
-	loop := low == 0xc2
-	kind := 1
-	if loop {
-		kind = 1
+	if low == 0x39 {
+		// 0x1039 是“一句台词的语音组”：名字用逗号列出同一句的 A/B/C
+		// 变体。原版按角色/版本选一条；移植版取第一条，绝不能再把整段
+		// `A,B,C` 当文件名（资源不存在，语音会整段静音）。
+		if comma := strings.Index(nameValue, ","); comma >= 0 {
+			nameValue = strings.TrimSpace(nameValue[:comma])
+		}
+		kind = 2
 	}
-	v.audio = append(v.audio, Audio{Kind: kind, Name: name(), Volume: 1, Loop: loop, Channel: channel})
+	if nameValue == "" {
+		return
+	}
+	v.audio = append(v.audio, Audio{Kind: kind, Name: nameValue, Volume: 1, Loop: loop, Channel: channel})
 }
 
 // execSystem 处理系统命令。
@@ -989,6 +1398,15 @@ func (v *VM) execSystem(r *script.Record) {
 		// 每条都停一次会让整页永远画不出来。界面定义段由"下一条标签"或
 		// 末尾的 0x10 收尾（见 execFlow）。
 		v.addScreenItem(r)
+	case 0x0005:
+		// 场景/模式切换（view 的調教オンリーモード、93_01 的 SCENE）：
+		// 原引擎在这里进入独立场景模式并等待输入。以前完全 no-op，
+		// 后面紧跟的自跳会变成 4096 条指令的死循环，宿主界面卡住。
+		// 必须同时清掉上一张菜单界面，否则点击会被旧 menu 的格子吃掉。
+		v.screen = nil
+		v.screenFilled = false
+		v.mapMenu = false
+		v.step = StepAwaitInput
 	case 0x00e3:
 		// 立绘鉴赏器（CHARACTER VIEWER）：原版在这里切到"立绘查看"模式，
 		// 画面由引擎按 _charaview 的布局自绘。紧跟其后的 0x10 是"戻る"，
@@ -1027,8 +1445,33 @@ func (v *VM) execMisc(r *script.Record) {
 			v.title = string(r.Raw)
 		}
 	case 0x0082:
-		v.waitMs = atoiOr(string(r.Raw), 0)
-		// 等待是“本帧还要继续”，不是等点击：由 session 按时间推进。
+		// 新世代的载礼是 little-endian u32（start 里 58 1b 00 00 = 7000ms），
+		// 以前按 ASCII 解析，首字节是 'X'/0xE8，永远得到 0，整条时间轴
+		// 被当成没有等待。
+		if len(r.Raw) >= 4 {
+			v.waitMs = int(binary.LittleEndian.Uint32(r.Raw[:4]))
+		} else {
+			v.waitMs = atoiOr(string(r.Raw), 0)
+		}
+		if v.waitMs > 0 {
+			v.step = StepWait
+		}
+	case 0x0010:
+		// 变量赋值（`u16 mode, u16 index, u16 value, u16 flag`）。
+		// 与 0x0082 的等待共用 op5，但载荷长度不同：等待是 4 字节整数，
+		// 赋值是 6 字节字段表，按长度分派比按 op 号猜更稳。
+		if len(r.Raw) >= 6 {
+			v.setVarFrom(r)
+			return
+		}
+		if len(r.Raw) >= 4 {
+			v.waitMs = int(binary.LittleEndian.Uint32(r.Raw[:4]))
+		} else {
+			v.waitMs = atoiOr(string(r.Raw), 0)
+		}
+		if v.waitMs > 0 {
+			v.step = StepWait
+		}
 	case 0x0030:
 		// 界面的达成率（op5/0x30）：载荷是**一个字节**的档位（1 = 100%、0 = 0%），
 		// 不是 ASCII 数字。原版由 MEMORY COMPLETE 的 PERCENT100_YES /
@@ -1045,6 +1488,13 @@ func (v *VM) execMisc(r *script.Record) {
 		}
 		v.setPercentValue(level * 100)
 		v.percentReq = int32(level * 100)
+	case 0x0020:
+		// 两条连续的 7 字节赋值：`u16 mode,index,value,flag` 各一份。
+		// JUTAIJIMA/FEMALEWARRIOR 的地图/路线状态就是用它初始化的；
+		// 只读第一条会让第二条（$map）永远为 0，地图分支走不进去。
+		for off := 0; off+7 <= len(r.Raw); off += 7 {
+			v.setVarFrom(&script.Record{Raw: r.Raw[off : off+7]})
+		}
 	case 0x001E:
 		// 结束标记：回标题。
 		if !v.pop() {
@@ -1055,6 +1505,12 @@ func (v *VM) execMisc(r *script.Record) {
 		// `op5/0x00` 是空操作（出现在每个脚本开头，原版用来占位）。
 
 	}
+}
+
+// isTitleName 判断界面底图是否是标题图（旧世代 title*，新世代 sys_title*）。
+func isTitleName(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, "title") || strings.HasPrefix(lower, "sys_title")
 }
 
 // splitPair 拆 "a,b"。
@@ -1237,6 +1693,14 @@ func (v *VM) StrVar(key string) string {
 		return ""
 	}
 	return v.strVars[key]
+}
+
+// NameFields 返回姓名输入要填的字段数（0 或 1 都表示只要一个名字）。
+func (v *VM) NameFields() int {
+	if v == nil || v.nameFields <= 0 {
+		return 1
+	}
+	return v.nameFields
 }
 
 // StrVars 返回全部字符串变量的副本（存档用）。

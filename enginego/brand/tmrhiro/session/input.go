@@ -142,11 +142,20 @@ func (s *Session) applyPercent(percent int) {
 		for i := range s.sceneList {
 			s.unlockedScene[i] = true
 		}
+		s.saveProgress()
 		return
 	}
 	s.unlockedCG = make(map[string]bool)
 	s.unlockedScene = make(map[int]bool)
+	s.saveProgress()
 }
+
+// saveProgress 把 CG/场景解锁集写回 kizuna-settings.json。
+//
+// 原版 MEMORY COMPLETE 改的是全局存档里的解锁位，退出再进依然有效；
+// 以前这里只改内存，玩家回到标题再进データ閲覧就又变回 NO DATA。
+// 走 saveSettings 即可：它写的快照里已经含 unlocked_cg / unlocked_scene。
+func (s *Session) saveProgress() { s.saveSettings() }
 
 // pointerMenu 处理暂停菜单的点击。
 func (s *Session) pointerMenu(x, y int) (core.Step, bool, error) {
@@ -283,6 +292,9 @@ func (s *Session) pointerConfig(op uint32, x, y int) (core.Step, bool, error) {
 	px, py := int(x), int(y)
 	// 悬停位置：控件高亮与按钮高亮都用它。
 	s.overlayHoverX, s.overlayHoverY = px, py
+	if s.system == nil {
+		return s.pointerLegacyConfig(op, px, py)
+	}
 	// 滑杆拖动：按住不放时连续改值，原版就是这么操作的（没有"确定"按钮）。
 	if op == 6 {
 		if part, rect, row, ok := s.systemPartAt(px, py); ok && part.Kind == "SW_SLIDE" {
@@ -296,6 +308,17 @@ func (s *Session) pointerConfig(op uint32, x, y int) (core.Step, bool, error) {
 			s.overlayPage = index
 			s.overlayHover = index
 			return s.step, true, nil
+		}
+	}
+	// 悬停到页签/底部按钮时也要让 composeConfig 知道该高亮哪一块：
+	// overlayHover 存的是“页签下标”，-1 表示没有。
+	if op == 0 {
+		s.overlayHover = -1
+		for index, rect := range s.ui.System.PageButtons {
+			if rect.Contains(px, py) {
+				s.overlayHover = index
+				break
+			}
 		}
 	}
 	// 左下角三个动作按钮（顺序与坐标都来自 _system，不能按字段名猜）：
@@ -333,6 +356,43 @@ func (s *Session) pointerConfig(op uint32, x, y int) (core.Step, bool, error) {
 	return s.step, true, nil
 }
 
+// pointerLegacyConfig 处理旧世代设置页的点击。
+//
+// sys_system01/02 的底部条（GRD 局部 y≈557..580）有两块页签和一块返回：
+// 页签把 overlayPage 在 0/1 之间切换，最右侧或右键关闭。其它点击一律
+// 吃掉，不能让剧情/标题按钮从设置页下面接走。
+func (s *Session) pointerLegacyConfig(op uint32, x, y int) (core.Step, bool, error) {
+	closeConfig := func() (core.Step, bool, error) {
+		s.overlay = overlayNone
+		s.overlayHover = -1
+		s.saveSettings()
+		return s.step, true, nil
+	}
+	if op == 4 || op == 5 {
+		return closeConfig()
+	}
+	if op != 1 && op != 3 {
+		return s.step, true, nil
+	}
+	// 右上角/顶栏：原版也把这里当返回。
+	if y < 70 && x > s.frameW-120 {
+		return closeConfig()
+	}
+	// 底部条：左半 = 文字设定，右半 = 音设定，最右 120px = 返回。
+	if y >= 540 {
+		switch {
+		case x >= s.frameW-120:
+			return closeConfig()
+		case x >= s.frameW/2:
+			s.overlayPage = 1
+		default:
+			s.overlayPage = 0
+		}
+		return s.step, true, nil
+	}
+	return s.step, true, nil
+}
+
 // applySystemPart 处理按钮组被点击：按命中的单元下标改成对应设置。
 //
 // 原版每个控件都直接改全局设置（音量、速度、开关），没有"确定"按钮，
@@ -345,22 +405,25 @@ func (s *Session) applySystemPart(part config.SystemPart, rect config.Rect, inde
 		s.textSpeed = clampIntValue(index+1, 10)
 	case "S_AUTOSPEED":
 		s.autoSpeed = clampIntValue(index+1, 10)
-		s.autoWait = autoDelay(s.autoSpeed)
+		s.autoWait = autoWaitFromSpeed(s.autoSpeed)
+	// ON/OFF 两格：第 0 格是 ON、第 1 格是 OFF（手册截图与图集一致的顺序）。
+	// 以前写成 `index == 1` 表示"点 OFF 反而打开"，于是开关的显示与实际
+	// 行为整体反着（点 ON 变关、点 OFF 变开）。
 	case "S_SKIP":
-		s.skipUnread = index == 1
+		s.skipUnread = index == 0
 	case "S_SKIP_H_STOP":
-		s.ceaseSkip = index == 1
+		s.ceaseSkip = index == 0
 	case "S_GRAPHIC":
-		s.effects = index == 1
+		s.effects = index == 0
 	case "S_AUTO_VOICE_CUT":
-		s.autoVoiceCut = index == 1
+		s.autoVoiceCut = index == 0
 	case "S_READ_TEXT_COLOR":
-		s.readColorOn = index == 1
+		s.readColorOn = index == 0
 	case "S_VULGAR_WORD":
-		s.vulgarWord = index == 1
+		s.vulgarWord = index == 0
 	case "S_WINDOW_BASE_DRAW":
 		// 「テキストウィンドウのベースを表示する」：关掉时对话框只留文字。
-		s.windowBaseDraw = index == 1
+		s.windowBaseDraw = index == 0
 	case "S_MES_CONFIRM":
 		// 確認メッセージ：4 行 × 2 列，每一行是独立的开关
 		// （Save / Load / QuickSave / QuickLoad），保存时按"键名#行号"记列号，
@@ -404,6 +467,12 @@ func (s *Session) applySystemPart(part config.SystemPart, rect config.Rect, inde
 func (s *Session) systemPartAt(x, y int) (config.SystemPart, config.Rect, int, bool) {
 	for _, part := range s.ui.System.Parts {
 		if part.Page != s.overlayPage+1 || part.W <= 0 || part.H <= 0 {
+			continue
+		}
+		// 页签/底部动作按钮是导航，由 pointerConfig 单独处理；放在这里会
+		// 让“点第一条滑杆”先命中同位置的页签（两者重叠在 y=67..97）。
+		switch part.Key {
+		case "S_PAGE", "S_GAME", "S_TITLE", "S_END":
 			continue
 		}
 		if part.Kind == "SW_SLIDE" {
@@ -469,20 +538,17 @@ func (s *Session) slidePercent(part config.SystemPart, x int) int {
 // 同时把档位存进 systemChoices（键名带行号），滑块位置下次进入时按它回显。
 func (s *Session) applySystemSlide(part config.SystemPart, rect config.Rect, row int, percent int) {
 	percent = clampIntValue(percent, 100)
+	// 本作有两组音量滑杆：
+	//   S_SOUND_VOLUME（サウンド页，4 条）：BGM / ボイス / 通常SE / H系SE；
+	//   S_SOUND        （同页 8x2 的 ON/OFF 组，不写音量）。
+	// 按条数（Total）而不是固定 3 条映射，避免 H系SE 落到 SE 上。
+	s.bgmVolumeChanged = false
 	switch part.Key {
-	case "S_SOUND":
+	case "S_SOUND_VOLUME", "S_SOUND":
 		switch row {
 		case 0:
 			s.bgmVolume = float64(percent) / 100
-		case 1:
-			s.voiceVolume = float64(percent) / 100
-		default:
-			s.seVolume = float64(percent) / 100
-		}
-	case "S_SOUND_VOLUME":
-		switch row {
-		case 0:
-			s.bgmVolume = float64(percent) / 100
+			s.bgmVolumeChanged = true
 		case 1:
 			s.voiceVolume = float64(percent) / 100
 		default:
@@ -491,6 +557,26 @@ func (s *Session) applySystemSlide(part config.SystemPart, rect config.Rect, row
 	}
 	s.storeSystemChoice(part.Key+"#"+itoa(row), percent)
 	s.saveSettings()
+	// 音量变化必须立刻传到播放器：宿主只在“新的 play 事件”里读音量，
+	// 当前正在播的 BGM 不会自己变小声。
+	//
+	// 两类事件的区别（见宿主 game_audio）：
+	//   - Kind=7 不带通道 = “音乐衰减”系数，只作用于 BGM；
+	//   - Kind=7 带通道   = 该通道的绝对增益（语音/音效）；
+	//   - BGM 用“同名重发”更新：Flutter 侧遇到相同文件路径只改增益，不会从头播。
+	// 所以 BGM 发一条 path 相同、volume 新值的 play 事件最稳。
+	if s.bgmVolumeChanged {
+		if s.bgm != "" && s.audio != nil && s.set != nil {
+			if raw := s.set.EntryOrEmpty(s.bgm); len(raw) > 0 {
+				if path, err := s.audio.Write(s.bgm, raw); err == nil {
+					s.pending = append(s.pending, core.AudioEvent{
+						Kind: 0, Path: path, Volume: s.bgmVolume, Loop: true,
+						Channel: 0xFFFFFFFF, Group: 0xFFFFFFFF,
+					})
+				}
+			}
+		}
+	}
 }
 
 // pointerBacklog 处理回想：滚轮/上下拖动滚动，右键关闭。
@@ -568,6 +654,19 @@ func (s *Session) pointerScreenMenu(op uint32, x, y int) (core.Step, bool, error
 			return s.step, true, nil
 		}
 		s.screenHover = index
+		// MUSIC GALLERY 的曲目行/停止行由引擎直接处理：它们给的是 BGM 资源名
+		// （BGM01…）和 STOP，脚本里没有同名标签，走 jumpScreenLabel 会静默失败
+		// （玩家点一排曲子都没反应）。原版就是在这里按资源名起播/停止。
+		if item, ok := s.screenItemAt(index); ok {
+			switch item.Kind {
+			case vm.ScreenItemBGM:
+				s.playGalleryBGM(item.Names)
+				return s.step, true, nil
+			case vm.ScreenItemBGMStop:
+				s.stopGalleryBGM()
+				return s.step, true, nil
+			}
+		}
 		label := s.screenLabel(index)
 		if label == "" {
 			return s.step, true, nil
@@ -644,6 +743,10 @@ func (s *Session) backToTitle() (core.Step, bool, error) {
 	s.messageVisible = false
 	s.text = ""
 	s.speaker = ""
+	// 回标题也是一次"离开当前进度"：已读表与解锁集在这里落盘，
+	// 否则玩家在标题页直接退出会丢掉最后一段的已读记录（SKIP 又会卡住）。
+	s.flushReadMarks()
+	s.flushProgress()
 	if err := s.vm.StartAt(entryStart, "TITLE"); err == nil {
 		s.vm.Run(commandBudget)
 		s.absorb()
@@ -659,14 +762,24 @@ func (s *Session) backToTitle() (core.Step, bool, error) {
 // "现在是不是开着"回给宿主；所以这里改的是引擎侧镜像并让宿主同步。
 func (s *Session) toggleAuto() {
 	s.autoActive = !s.autoActive
+	// 不能发裸 "auto"：宿主收到后是取反，而引擎已经先翻了本地状态，
+	// 两边会互相抵消（第二次点击后面板没反应）。发明确的目标值，
+	// player_screen 的 auto:on/off 分支会做幂等设置。
 	if s.autoActive {
-		s.requestHost("auto")
+		s.forceHost("auto:on")
+	} else {
+		s.forceHost("auto:off")
 	}
 }
 
 func (s *Session) toggleSkip() {
-	s.skipUnread = !s.skipUnread
-	s.forceHost("skip")
+	// 只翻转宿主的 SKIP 状态，不改设置里的“未読もスキップ”开关。
+	s.hostSkip = !s.hostSkip
+	if s.hostSkip {
+		s.forceHost("skip:on")
+	} else {
+		s.forceHost("skip:off")
+	}
 }
 
 // handleToolbarClick 处理对话框底部工具条的点击。
@@ -693,6 +806,9 @@ func (s *Session) handleToolbarClick(index int) bool {
 		// 语音重播：重播当前这句的语音（脚本 0x30 的第三字段）。
 		s.replayVoice()
 	case ActionSystem:
+		// 两代都用原版自绘设置页：旧世代是 sys_system01/02 整屏图（文字/音），
+		// 新世代是 sys_system_base_0N + 控件图集。以前旧世代直接甩给宿主，
+		// 玩家看到的是 Flutter 设置而不是原版界面（或路由失败时什么都没有）。
 		s.openConfig()
 	case ActionClose:
 		// CLEAR = 清空消息窗（原版把正文与名字一起清掉，等下一句）。

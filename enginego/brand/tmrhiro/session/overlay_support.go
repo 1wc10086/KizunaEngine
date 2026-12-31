@@ -3,6 +3,7 @@ package session
 import (
 	"time"
 
+	"kizuna/enginego/brand/bishop/gfx"
 	"kizuna/enginego/brand/tmrhiro/config"
 	"kizuna/enginego/brand/tmrhiro/grd"
 	"kizuna/enginego/brand/tmrhiro/save"
@@ -122,6 +123,34 @@ func padSlot(slot uint32) string {
 	return text
 }
 
+// truncateToWidth 把一行文字硬截到指定像素宽（超出的部分直接丢掉）。
+//
+// 原版存档卡片的三行文字是**单行**绘制的（日期 + 台词摘要都只占一行），
+// 长台词会被卡片边界裁掉。我们的文字是交给宿主按 rune 排版的，没有裁剪
+// 概念，超过宽度的句子会折行、把整段摘要撑到卡片外（玩家看到的
+// "text 显示超过存档卡片"）。这里按与原引擎相同的字宽规则（全角一档、
+// 半角半档）预先截断，保证只占一行。
+func truncateToWidth(text string, size, maxWidth int) string {
+	if text == "" || size <= 0 || maxWidth <= 0 {
+		return text
+	}
+	width := 0
+	for index, character := range text {
+		advance := size
+		if character < 0x80 || (character >= 0xFF61 && character <= 0xFF9F) {
+			advance = size / 2
+			if advance < 1 {
+				advance = 1
+			}
+		}
+		if width+advance > maxWidth {
+			return text[:index]
+		}
+		width += advance
+	}
+	return text
+}
+
 // trimSpace / itoa 是界面文字用的小工具（避免为一处调用引入 strings 依赖）。
 func trimSpace(value string) string {
 	start := 0
@@ -177,3 +206,58 @@ func shrinkFrame(frame *grd.Image, width, height int) (save.Thumb, bool) {
 	}
 	return save.Thumb{Width: width, Height: height, Pixels: out}, true
 }
+
+// shrinkCanvas 直接从画布缓冲采样成缩略图，不复制整帧。
+//
+// 为什么单独一份而不是复用 shrinkFrame：缩略图要在**每次合成**（约 30fps）
+// 时刷新，复制 3.7MB 的画面只为缩到 128x72 太浪费；这里按目标像素直接读
+// 源缓冲，一次只有 9216 次采样。
+func shrinkCanvas(canvas *gfx.BgraCanvas, width, height int) (save.Thumb, bool) {
+	if canvas == nil || width <= 0 || height <= 0 || canvas.Width <= 0 || canvas.Height <= 0 {
+		return save.Thumb{}, false
+	}
+	source := canvas.Buffer
+	stride := canvas.Width * 4
+	out := make([]byte, width*height*4)
+	for y := 0; y < height; y++ {
+		sy := y * canvas.Height / height
+		if sy >= canvas.Height {
+			sy = canvas.Height - 1
+		}
+		row := sy * stride
+		for x := 0; x < width; x++ {
+			sx := x * canvas.Width / width
+			si := row + sx*4
+			di := (y*width + x) * 4
+			if si+3 >= len(source) {
+				continue
+			}
+			out[di] = source[si]
+			out[di+1] = source[si+1]
+			out[di+2] = source[si+2]
+			out[di+3] = 255
+		}
+	}
+	return save.Thumb{Width: width, Height: height, Pixels: out}, true
+}
+
+// refreshThumbPreview 刷新"存档用画面缩略图"。
+//
+// 只在**没有**引擎界面时采样：暂停菜单/存读档/设置/回想开着的时候，画布
+// 上是界面本身，采下来的缩略图会是一整片深色（玩家看到的就是"存档图片
+// 全黑"）。采样节流到 350ms：缩略图只用于存档卡片，不需要逐帧精度，而
+// 每次 9216 个像素的读取在低端机上也不该按 30fps 跑。
+func (s *Session) refreshThumbPreview(now time.Time) {
+	if s == nil || s.stage == nil || s.overlay != overlayNone {
+		return
+	}
+	if !s.thumbPreviewAt.IsZero() && now.Sub(s.thumbPreviewAt) < 350*time.Millisecond {
+		return
+	}
+	s.thumbPreviewAt = now
+	if thumb, ok := shrinkCanvas(s.stage.Canvas(), thumbWidth, thumbHeight); ok {
+		s.thumbPreview = thumb
+		s.thumbPreviewOK = true
+	}
+}
+

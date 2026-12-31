@@ -33,7 +33,8 @@ class FolderPicker {
   static const MethodChannel _channel = MethodChannel('kizuna/folder');
 
   static bool get supported =>
-      Platform.isAndroid || Platform.isWindows || Platform.isMacOS;
+      Platform.isAndroid || Platform.isWindows || Platform.isMacOS ||
+      Platform.isLinux || Platform.isIOS;
 
   static Future<FolderPickResult?> pick() async {
     if (!supported) {

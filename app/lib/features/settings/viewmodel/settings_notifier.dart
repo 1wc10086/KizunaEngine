@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
 import '../../../core/audio/game_audio.dart' as audio_core;
 import '../../../core/platform/app_paths.dart';
@@ -51,12 +52,12 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     // UnmountedRefException）后再去读一次。
     final repo = _repo;
     final loaded = await repo.loadAppSettings();
-    // 首次启动（或用户清空过目录）时落到平台默认目录。这里持久化一次，
+    // 首次启动时落到平台默认目录。显式清空的目录列表保持为空。这里持久化一次，
     // 避免每次启动都重新解析 path_provider，也让“恢复默认”有明确的值。
-    if ((loaded.gameRoot ?? '').trim().isEmpty) {
+    if (loaded.gameRoots == null && loaded.roots.isEmpty) {
       try {
         final root = await defaultGameRoot();
-        final updated = loaded.copyWith(gameRoot: root);
+        final updated = loaded.copyWith(gameRoots: [root], gameRoot: root);
         await repo.saveAppSettings(updated);
         return updated;
       } catch (_) {
@@ -66,58 +67,69 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     return loaded;
   }
 
-  Future<void> _store(AppSettings settings) async {
-    await _repo.saveAppSettings(settings);
-    state = AsyncData(settings);
+  Future<void> _pendingWrite = Future<void>.value();
+
+  // Read the latest committed settings inside the queue so rapid changes to
+  // separate controls do not write stale copies over one another.
+  Future<void> _update(AppSettings Function(AppSettings) change) {
+    final operation = _pendingWrite.then((_) async {
+      final updated = change(state.asData?.value ?? await future);
+      await _repo.saveAppSettings(updated);
+      state = AsyncData(updated);
+    });
+    _pendingWrite = operation.then<void>((_) {},
+        onError: (Object _, StackTrace __) {});
+    return operation;
   }
 
-  Future<void> setGameRoot(String? root) async {
-    final current = state.valueOrDefault;
-    final trimmed = (root ?? '').trim();
-    if (trimmed.isEmpty) {
-      await _store(current.copyWith(clearGameRoot: true));
-    } else {
-      await _store(current.copyWith(gameRoot: trimmed));
-    }
-  }
+  Future<void> _modifyRoots(List<String> Function(List<String>) change) =>
+      _update((current) {
+        final roots = List<String>.unmodifiable(change(current.roots));
+        return current.copyWith(
+          gameRoots: roots,
+          gameRoot: roots.firstOrNull,
+          clearGameRoot: roots.isEmpty,
+        );
+      });
 
-  // 消息窗开关只落盘；"把开关推给正在运行的引擎"由播放页监听设置完成。
-  // 让设置层反过来 import 播放层会把两个 feature 绑成环，而且引擎没跑时
-  // 这条调用本来就没有意义。
-  Future<void> setShowMessageFrame(bool value) async {
-    final current = state.valueOrDefault;
-    await _store(current.copyWith(showMessageFrame: value));
-  }
+  Future<void> addGameRoot(String path) => _modifyRoots((roots) {
+        final normalized = p.normalize(path.trim());
+        return {...roots, normalized}.toList();
+      });
 
-  Future<void> setAutoUpdateCheck(bool value) async {
-    final current = state.valueOrDefault;
-    await _store(current.copyWith(autoUpdateCheck: value));
-  }
+  Future<void> removeGameRoot(String path) =>
+      _modifyRoots((roots) => roots.where((root) => root != path).toList());
 
-  Future<void> setThemeMode(AppThemeMode mode) async {
-    final current = state.valueOrDefault;
-    await _store(current.copyWith(themeMode: mode));
-  }
+  Future<void> setGameRoot(String? root) => _modifyRoots((_) {
+        final trimmed = (root ?? '').trim();
+        return trimmed.isEmpty ? const [] : [trimmed];
+      });
 
-  Future<void> setThemePalette(String paletteId) async {
-    final current = state.valueOrDefault;
-    await _store(current.copyWith(themePaletteId: paletteId));
-  }
+  Future<void> setShowMessageFrame(bool value) =>
+      _update((current) => current.copyWith(showMessageFrame: value));
 
-  Future<void> setAmoled(bool value) async {
-    final current = state.valueOrDefault;
-    await _store(current.copyWith(amoled: value));
-  }
+  Future<void> setAutoUpdateCheck(bool value) =>
+      _update((current) => current.copyWith(autoUpdateCheck: value));
 
-  Future<void> setFontScale(double value) async {
-    final current = state.valueOrDefault;
-    await _store(current.copyWith(fontScale: value.clamp(0.8, 1.5).toDouble()));
-  }
+  Future<void> setThemeMode(AppThemeMode mode) =>
+      _update((current) => current.copyWith(themeMode: mode));
 
-  Future<void> setLanguage(AppLanguage value) async {
-    final current = state.valueOrDefault;
-    await _store(current.copyWith(language: value));
-  }
+  Future<void> setThemePalette(String paletteId) =>
+      _update((current) => current.copyWith(themePaletteId: paletteId));
+
+  Future<void> setAmoled(bool value) =>
+      _update((current) => current.copyWith(amoled: value));
+
+  Future<void> setFontScale(double value) => _update(
+        (current) => current.copyWith(fontScale: value.clamp(0.8, 1.5).toDouble()),
+      );
+
+  Future<void> setLanguage(AppLanguage value) =>
+      _update((current) => current.copyWith(language: value));
+
+  Future<void> setFrameRate(AppFrameRate value) =>
+      _update((current) => current.copyWith(frameRate: value));
+
 }
 
 final appSettingsProvider =

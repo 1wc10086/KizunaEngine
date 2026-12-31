@@ -51,9 +51,6 @@ class PlayerControls extends StatelessWidget {
                     value: skip,
                     onChanged: onSkip,
                   ),
-                  // 存档与鉴赏不放在这里：游戏本身就带这两套界面（Bishop 的
-                  // [data screen] / [museum phase]），由引擎绘制并处理点击。
-                  // 这里只留一个"菜单"入口，把 ESC 送给引擎展开游戏内菜单条。
                   _Action(
                     label: l10n.playerMenu,
                     icon: Icons.menu,

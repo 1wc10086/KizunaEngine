@@ -1,7 +1,7 @@
 # Project-level configuration.
 cmake_minimum_required(VERSION 3.13)
 # VERSION 跟随 app/pubspec.yaml，由 `python3 tools/version.py stamp` 同步。
-project(runner VERSION 1.0.0 LANGUAGES CXX)
+project(runner VERSION 1.0.1 LANGUAGES CXX)
 
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.
@@ -15,8 +15,8 @@ set(APPLICATION_ID "com.kizuna.engine")
 cmake_policy(SET CMP0063 NEW)
 
 # Load bundled libraries from the lib/ directory relative to the binary.
-# BUILD_RPATH 让 `flutter run` 也能找到 libengine/libkernel；INSTALL_RPATH 覆盖
-# `flutter build linux` 产出的 bundle。
+# BUILD_RPATH 让 `flutter run` 也能找到 libenginego/libkizunalua；INSTALL_RPATH
+# 覆盖 `flutter build linux` 产出的 bundle。
 set(CMAKE_INSTALL_RPATH "$ORIGIN/lib")
 set(CMAKE_BUILD_RPATH "$ORIGIN/lib")
 
@@ -104,13 +104,15 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
-# Go 引擎 / 内核 / C++ 核心共享库。
+# 原生共享库（enginego / libkizunalua）。
 #
-# CI 在 CMake configure 之前把 `go build -buildmode=c-shared` 和 enginec 的产物
-# 放到 app/native/linux/；本地没构建原生库时这里整体跳过，Flutter 本体仍可运行，
-# 只是打开游戏时 FFI 会报“找不到 libenginego.so / libenginec.so”。
-# 用 glob 而不是写死文件名：Go 产物是 libenginego.so，C++ 是 libenginec.so，
-# 早期这里写的 libengine.so 两边都不匹配，导致本地 CMake 安装漏库。
+# 构建前把 `go build -buildmode=c-shared` 的产物和 tools/build-lua.sh 生成的
+# libkizunalua.so 放到 app/native/linux/；没放时这里整体跳过，Flutter 本体仍
+# 可运行，只是打开游戏或翻译时 FFI 会报“找不到 libenginego.so /
+# libkizunalua.so”。当前只有 Android 流水线处于启用状态，本规则供桌面打包
+# 复用，不会在 CI 之外自动触发编译。
+# 用 glob 而不是写死文件名：早期这里写的 libengine.so 两边都不匹配，
+# 导致本地 CMake 安装漏库。
 set(KIZUNA_NATIVE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../native/linux")
 file(GLOB KIZUNA_NATIVE_LIBS "${KIZUNA_NATIVE_DIR}/*.so" "${KIZUNA_NATIVE_DIR}/*.so.*")
 if(KIZUNA_NATIVE_LIBS)

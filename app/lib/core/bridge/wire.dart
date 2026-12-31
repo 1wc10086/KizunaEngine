@@ -234,6 +234,75 @@ class KzReader {
     return out;
   }
 
+  /// Reads every f64 inside a list field, in wire order.
+  ///
+  /// Go writes FxParams as direct f64 fields (ids 0..15) inside the list
+  /// payload, while clip/affine-style fields are sometimes wrapped in one
+  /// nested list item; [each] only sees the nested form, so collect both.
+  List<double> f64Values(int id) {
+    final field = _fields[id];
+    if (field == null || field.type != KzFieldTypes.list) {
+      return const <double>[];
+    }
+    final out = <double>[];
+    _collectF64(field.value, out);
+    return out;
+  }
+
+  /// Reads every i32 inside a list field, in wire order (same dual-form
+  /// handling as [f64Values]; used for clip/source rectangles).
+  List<int> i32Values(int id) {
+    final field = _fields[id];
+    if (field == null || field.type != KzFieldTypes.list) {
+      return const <int>[];
+    }
+    final out = <int>[];
+    _collectI32(field.value, out);
+    return out;
+  }
+
+  static void _collectI32(Uint8List payload, List<int> out) {
+    final data = ByteData.sublistView(payload);
+    var offset = 0;
+    while (offset + 8 <= payload.length) {
+      final type = data.getUint8(offset + 2);
+      final length = data.getUint32(offset + 4, Endian.little);
+      offset += 8;
+      if (length > payload.length - offset) {
+        return;
+      }
+      if (type == KzFieldTypes.i32 && length >= 4) {
+        out.add(ByteData.sublistView(payload, offset, offset + length)
+            .getInt32(0, Endian.little));
+      } else if (type == KzFieldTypes.list) {
+        _collectI32(
+            Uint8List.sublistView(payload, offset, offset + length), out);
+      }
+      offset += length;
+    }
+  }
+
+  static void _collectF64(Uint8List payload, List<double> out) {
+    final data = ByteData.sublistView(payload);
+    var offset = 0;
+    while (offset + 8 <= payload.length) {
+      final type = data.getUint8(offset + 2);
+      final length = data.getUint32(offset + 4, Endian.little);
+      offset += 8;
+      if (length > payload.length - offset) {
+        return;
+      }
+      if (type == KzFieldTypes.f64 && length >= 8) {
+        out.add(ByteData.sublistView(payload, offset, offset + length)
+            .getFloat64(0, Endian.little));
+      } else if (type == KzFieldTypes.list) {
+        _collectF64(
+            Uint8List.sublistView(payload, offset, offset + length), out);
+      }
+      offset += length;
+    }
+  }
+
   void each(int id, void Function(KzReader sub) visit) {
     final field = _fields[id];
     if (field == null || field.type != KzFieldTypes.list) {

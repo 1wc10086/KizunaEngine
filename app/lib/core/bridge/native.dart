@@ -17,23 +17,16 @@ typedef _KzEngineFreeC = Void Function(Pointer<Void>);
 typedef _KzEngineFreeDart = void Function(Pointer<Void>);
 typedef _KzEngineVersionC = Pointer<Utf8> Function();
 typedef _KzEngineVersionDart = Pointer<Utf8> Function();
-typedef _KzInvokeC = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _KzInvokeDart = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _KzFreeC = Void Function(Pointer<Void>);
-typedef _KzFreeDart = void Function(Pointer<Void>);
-typedef _KzVersionC = Pointer<Utf8> Function();
-typedef _KzVersionDart = Pointer<Utf8> Function();
 
-/// 按平台列出原生库的候选加载方式，顺序即优先级。
+/// 按平台列出播放引擎的候选加载方式，顺序即优先级。
 ///
-/// [base] 是不带前后缀的名字：`enginego` / `enginec` / `kernel`。
+/// [base] 是不带前后缀的名字：`enginego` / `enginekr`。
 ///
-/// - iOS：引擎与内核由 `bridge/` 模块编译成一个 c-archive 静态链接进
-///   Runner 可执行文件（iOS 不支持 c-shared，两个 archive 又会撞 Go 运行时
-///   符号），所以符号在进程镜像里，用 [DynamicLibrary.process]。
+/// - iOS：Go 播放引擎由 `bridge/` 模块编译成 c-archive 静态链接进
+///   Runner，在进程镜像里用 [DynamicLibrary.process] 查找。
 ///   此时 [base] 选不了库：符号来自链接阶段，两种引擎不能同时进同一个镜像。
 /// - macOS：enginego 的发布包静态链接 bridge；保留 dylib 候选是为了兼容旧布局
-///   （把 .dylib 放进 Contents/Frameworks 的调试构建）。enginec 只有 dylib。
+///   （把 .dylib 放进 Contents/Frameworks 的调试构建）。enginekr 只有 dylib。
 /// - Android：.so 由 APK 的 lib/<abi>/ 提供，系统按包名搜索。
 /// - Windows：DLL 放在 exe 旁边，绝对路径优先，避免 PATH 上有同名旧库。
 /// - Linux：Flutter runner 的 RPATH 是 `$ORIGIN/lib`，先按 bundle 布局找，
@@ -63,7 +56,7 @@ List<DynamicLibrary Function()> _nativeLoaders(String base) {
       () => DynamicLibrary.open('lib$base.dylib'),
     ];
     // 进程镜像里静态链接的是 bridge（Go 引擎）的 KzEngine*：enginego 先试它，
-    // 避免捡到旧的 libenginego.dylib；enginec 从不进进程镜像，对它的 process()
+    // 避免捡到旧的 libenginego.dylib；enginekr 从不进进程镜像，对它的 process()
     // 只可能探到另一个引擎，所以干脆不列，缺 dylib 时报"打不开"而不是用错内核。
     return base == 'enginego'
         ? <DynamicLibrary Function()>[
@@ -102,17 +95,17 @@ DynamicLibrary _tryOpen(String base, String probe) {
 
 class NativeEngineBindings {
   final DynamicLibrary library;
-  /// 打开的是哪一份实现：`enginego` / `enginec`。两份库的 C ABI 只有
+  /// 打开的是哪一份实现：`enginego` / `enginekr`。两份库的 C ABI 只有
   /// [versionString] 的字符串所有权不同（见 [_freesVersion]）。
   final String nativeLibrary;
   // C ABI 前缀：Go 版导出 KzEngine*，C++ 版导出 KzcEngine*。两份实现符号不同，
   // 这样 iOS/macOS 可以把两个静态库链进同一个进程而不会撞符号（协议字节完全
   // 相同，只有入口名不同）。
-  String get _prefix => nativeLibrary == 'enginec' ? 'KzcEngine' : 'KzEngine';
+  String get _prefix => nativeLibrary == 'enginekr' ? 'KzcEngine' : 'KzEngine';
 
-  // enginec 的 KzcEngineVersion 返回静态字符串（见 enginec/ffi/enginec_ffi.cpp），
+  // enginekr 的 KzcEngineVersion 返回静态字符串（见 other/enginekr/ffi/enginekr_ffi.cpp），
   // 对它调 KzcEngineFree 就是 free 一个非堆指针；Go 版返回 C.CString，必须释放。
-  bool get _freesVersion => nativeLibrary != 'enginec';
+  bool get _freesVersion => nativeLibrary != 'enginekr';
   late final _KzEngineCreateDart _create =
       library.lookupFunction<_KzEngineCreateC, _KzEngineCreateDart>(
           '${_prefix}Create');
@@ -131,14 +124,14 @@ class NativeEngineBindings {
 
   NativeEngineBindings(this.library, this.nativeLibrary);
 
-  /// 打开 [nativeLibrary] 这一份引擎实现：`enginego`（Go 版）或 `enginec`（C++ 内核）。
+  /// 打开 [nativeLibrary] 这一份引擎实现：`enginego`（Go 版）或 `enginekr`（C++ 内核）。
   ///
   /// 两份库说同一套协议，入口符号分别是 KzEngine* 与 KzcEngine*；宿主只按作品
   /// 换一个库名，其余调用路径完全不变。
   ///
   /// 第一个符号同时充当“库对不对”的探针。
   factory NativeEngineBindings.open(String nativeLibrary) {
-    final prefix = nativeLibrary == 'enginec' ? 'KzcEngine' : 'KzEngine';
+    final prefix = nativeLibrary == 'enginekr' ? 'KzcEngine' : 'KzEngine';
     return NativeEngineBindings(
         _tryOpen(nativeLibrary, '${prefix}Create'), nativeLibrary);
   }
@@ -158,6 +151,9 @@ class NativeEngineBindings {
       }
       try {
         final length = outLen.value;
+        if (length < 0) {
+          throw StateError('${_prefix}Invoke returned a negative response length');
+        }
         return Uint8List.fromList(responsePtr.asTypedList(length));
       } finally {
         _free(responsePtr.cast());
@@ -179,50 +175,6 @@ class NativeEngineBindings {
       if (_freesVersion) {
         _free(ptr.cast());
       }
-    }
-  }
-}
-
-class NativeKernelBindings {
-  final DynamicLibrary library;
-  late final _KzInvokeDart _invoke =
-      library.lookupFunction<_KzInvokeC, _KzInvokeDart>('KzInvoke');
-  late final _KzFreeDart _free =
-      library.lookupFunction<_KzFreeC, _KzFreeDart>('KzFree');
-  late final _KzVersionDart _version =
-      library.lookupFunction<_KzVersionC, _KzVersionDart>('KzVersion');
-
-  NativeKernelBindings(this.library);
-
-  factory NativeKernelBindings.open() =>
-      NativeKernelBindings(_tryOpen('kernel', 'KzInvoke'));
-
-  String invokeJson(String request) {
-    final requestPtr = request.toNativeUtf8();
-    try {
-      final responsePtr = _invoke(requestPtr.cast());
-      if (responsePtr == nullptr) {
-        throw StateError('KzInvoke returned null');
-      }
-      try {
-        return responsePtr.toDartString();
-      } finally {
-        _free(responsePtr.cast());
-      }
-    } finally {
-      calloc.free(requestPtr);
-    }
-  }
-
-  String versionString() {
-    final ptr = _version();
-    if (ptr == nullptr) {
-      throw StateError('KzVersion returned null');
-    }
-    try {
-      return ptr.toDartString();
-    } finally {
-      _free(ptr.cast());
     }
   }
 }

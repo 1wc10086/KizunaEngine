@@ -277,11 +277,44 @@ func (s *Set) readEntry(a *Archive, entry Entry) ([]byte, error) {
 	return data, nil
 }
 
+// readLooseScript 只查剧本补丁目录（script/scripts/translated/translation）。
+func (s *Set) readLooseScript(name string) ([]byte, bool) {
+	base := filepath.Base(name)
+	if base == "" || base != name {
+		return nil, false
+	}
+	exts := []string{""}
+	if filepath.Ext(base) == "" {
+		exts = []string{".sct", ".txt"}
+	}
+	for _, dir := range []string{"script", "scripts", "translated", "translation"} {
+		for _, ext := range exts {
+			path := filepath.Join(s.dir, dir, base+ext)
+			if !core.FileExists(path) {
+				continue
+			}
+			if data, err := os.ReadFile(path); err == nil {
+				return data, true
+			}
+		}
+	}
+	return nil, false
+}
+
 func (s *Set) readLoose(name string) ([]byte, bool) {
 	candidates := []string{name}
 	if filepath.Ext(name) == "" {
 		// 绿色版/补丁把个别资源以原扩展名放在目录里。
 		candidates = append(candidates, name+".grd", name+".sct", name+".txt", name+".bmp")
+	}
+	// 剧本补丁的约定目录：原引擎先查 script/%s.sct，再查 PAC；翻译工具
+	// 通常把 UTF-8 剧本放在这些位置。先查这里，避免同名 PAC 条目覆盖译文。
+	for _, dir := range []string{"script", "scripts", "translated", "translation"} {
+		if filepath.Ext(name) == "" {
+			candidates = append(candidates, filepath.Join(dir, name+".sct"), filepath.Join(dir, name+".txt"))
+		} else {
+			candidates = append(candidates, filepath.Join(dir, name))
+		}
 	}
 	for _, candidate := range candidates {
 		path := filepath.Join(s.dir, candidate)
@@ -314,6 +347,11 @@ func (s *Set) Entry(name string) ([]byte, error) {
 		return nil, fmt.Errorf("tmrhiro/pac: 空名字")
 	}
 	key := gameKey(name)
+	// 剧本补丁优先：原引擎的约定是 script/<name>.sct 覆盖 srp.pac。
+	// 只查这些约定目录，避免每个图像/音频名都扫一遍顶层目录。
+	if data, ok := s.readLooseScript(name); ok {
+		return data, nil
+	}
 	for _, group := range [][]*Archive{s.images, s.scripts, s.audio} {
 		for _, a := range group {
 			if entry, ok := a.entries[key]; ok {
