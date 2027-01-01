@@ -74,7 +74,10 @@ func ReadString(block []byte, offset int, encoding Encoding) string {
 	if len(text) == 0 {
 		return ""
 	}
-	if encoding != Utf16 && HasHighByte(text) && IsStrictUtf8(text) {
+	if encoding == Utf8 {
+		return DecodeLooseUtf8(text)
+	}
+	if encoding != Utf16 && HasHighByte(text) && isLikelyUtf8Text(text) {
 		return DecodeLooseUtf8(text)
 	}
 	return DecodeText(text, encoding)
